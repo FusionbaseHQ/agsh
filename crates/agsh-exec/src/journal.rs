@@ -47,10 +47,22 @@ fn unix_now() -> u64 {
 /// Variable names never journaled or replayed: session identity, prompt-time
 /// bookkeeping the shell derives itself, and positional parameters.
 fn skip_key(key: &str) -> bool {
-    if matches!(
-        key,
-        "AGSH_SESSION" | "PWD" | "OLDPWD" | "SHLVL" | "_" | "@" | "#" | "*" | "?" | "!"
-    ) {
+    if agsh_output::is_sensitive_env_name(key)
+        || matches!(
+            key,
+            "AGSH_PRIVATE"
+                | "AGSH_SESSION"
+                | "PWD"
+                | "OLDPWD"
+                | "SHLVL"
+                | "_"
+                | "@"
+                | "#"
+                | "*"
+                | "?"
+                | "!"
+        )
+    {
         return true;
     }
     // Positional parameters ($1, $2, …) live in the vars map under digit names.
@@ -87,14 +99,14 @@ fn apply_option(state: &mut ShellState, name: &str, on: bool) {
     }
 }
 
-/// A cheap copy of the journaled slice of shell state, diffed at each command
-/// boundary. Small maps at interactive cadence — the clone is negligible next
-/// to running the command itself.
+/// The journaled slice of shell state, diffed at each command boundary.
+/// The ignored profile_snapshot_diff test measures its cost for large shells.
 #[derive(Debug, Clone)]
 struct StateSnapshot {
     cwd: String,
     env: BTreeMap<String, String>,
     vars: BTreeMap<String, String>,
+    attrs: BTreeMap<String, (bool, bool)>,
     aliases: BTreeMap<String, String>,
     abbrs: BTreeMap<String, String>,
     funcs: BTreeMap<String, String>,
@@ -109,6 +121,12 @@ impl StateSnapshot {
             cwd: state.cwd().display().to_string(),
             env: state.exported_env().clone(),
             vars: state.vars().clone(),
+            attrs: state
+                .variable_names()
+                .into_iter()
+                .filter(|k| !state.is_array(k) && !state.is_assoc(k))
+                .map(|k| (k.to_string(), (state.is_exported(k), state.is_integer(k))))
+                .collect(),
             aliases: state.aliases().clone(),
             abbrs: state.abbreviations().clone(),
             funcs: state
@@ -136,6 +154,9 @@ impl SessionRecorder {
     /// `$AGSH_SESSION` (the session id) into the live state. `None` when no
     /// sessions directory can be resolved — the shell just runs unjournaled.
     pub fn begin(state: &mut ShellState) -> Option<Self> {
+        if state.is_private() {
+            return None;
+        }
         let dir = default_sessions_dir()?;
         Some(Self::begin_in(&dir, state))
     }
@@ -188,7 +209,11 @@ impl SessionRecorder {
     /// Flight recorder: the foreground command line is starting.
     pub fn command_started(&self, line: &str) {
         self.journal.append(&SessionEvent::Fg {
-            cmd: line.to_string(),
+            cmd: if crate::sensitive_assignment(line) {
+                "[sensitive assignment]".into()
+            } else {
+                line.to_string()
+            },
             at: unix_now(),
         });
     }
@@ -236,44 +261,49 @@ fn diff_snapshots(old: &StateSnapshot, new: &StateSnapshot) -> Vec<SessionEvent>
         }
     }
 
-    // Exported-variable sets first; a plain `Var` is only emitted for keys that
-    // are NOT exported (an `Env` replays as export_var, which covers both maps).
-    let mut env_set: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for (k, v) in &new.env {
-        if skip_key(k) || old.env.get(k) == Some(v) {
+    // Keep v1 for ordinary bindings. Use one atomic v2 record whenever
+    // value-only replay would lose an attribute or manufacture an empty value.
+    let keys: std::collections::BTreeSet<_> = old.attrs.keys().chain(new.attrs.keys()).collect();
+    for k in keys {
+        if skip_key(k) {
             continue;
         }
-        env_set.insert(k.as_str());
-        events.push(SessionEvent::Env {
-            k: k.clone(),
-            v: v.clone(),
-        });
-    }
-    for (k, v) in &new.vars {
-        if skip_key(k) || env_set.contains(k.as_str()) || new.env.contains_key(k) {
+        let (was_exported, was_integer) = old.attrs.get(k).copied().unwrap_or_default();
+        let (exported, integer) = new.attrs.get(k).copied().unwrap_or_default();
+        let value = new.vars.get(k);
+        if old.vars.get(k) == value
+            && old.attrs.get(k) == new.attrs.get(k)
+            && new.env.get(k) == old.env.get(k)
+        {
             continue;
         }
-        if old.vars.get(k) != Some(v) {
-            events.push(SessionEvent::Var {
+        let event = if k != "AGSH_CONFINE"
+            && (was_integer
+                || integer
+                || (was_exported && !exported && value.is_some())
+                || (was_exported && !old.vars.contains_key(k))
+                || (exported && value.is_none()))
+        {
+            SessionEvent::BindingV2 {
+                k: k.clone(),
+                v: value.cloned(),
+                exported,
+                integer,
+            }
+        } else if let Some(v) = new.env.get(k) {
+            SessionEvent::Env {
                 k: k.clone(),
                 v: v.clone(),
-            });
-        }
-    }
-    // Removals: `unset` drops a key from both maps, so dedupe across them.
-    let mut removed: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-    for k in old.env.keys() {
-        if !skip_key(k) && !new.env.contains_key(k) && !new.vars.contains_key(k) {
-            removed.insert(k.as_str());
-        }
-    }
-    for k in old.vars.keys() {
-        if !skip_key(k) && !new.vars.contains_key(k) && !new.env.contains_key(k) {
-            removed.insert(k.as_str());
-        }
-    }
-    for k in removed {
-        events.push(SessionEvent::Unset { k: k.to_string() });
+            }
+        } else if let Some(v) = value {
+            SessionEvent::Var {
+                k: k.clone(),
+                v: v.clone(),
+            }
+        } else {
+            SessionEvent::Unset { k: k.clone() }
+        };
+        events.push(event);
     }
 
     diff_string_map(&old.aliases, &new.aliases, &mut events, |k, v| {
@@ -306,7 +336,11 @@ fn diff_snapshots(old: &StateSnapshot, new: &StateSnapshot) -> Vec<SessionEvent>
         if !old.jobs.contains_key(pgid) {
             events.push(SessionEvent::Job {
                 pgid: *pgid,
-                cmd: cmd.clone(),
+                cmd: if crate::sensitive_assignment(cmd) {
+                    "[sensitive assignment]".into()
+                } else {
+                    cmd.clone()
+                },
                 at: unix_now(),
             });
         }
@@ -583,6 +617,24 @@ pub fn apply_session(session: &RestorableSession, state: &mut ShellState) -> Vec
                 .collect::<Vec<_>>()
                 .join(" ")
         ));
+    }
+
+    for (name, binding) in &session.bindings {
+        if skip_key(name) || name == "AGSH_CONFINE" || !state.unset(name) {
+            continue;
+        }
+        if let Some(value) = &binding.value {
+            state.set_var(name, value);
+        }
+        if binding.exported {
+            state.mark_exported(name);
+        } else {
+            state.unexport(name);
+        }
+        if binding.integer {
+            state.mark_integer(name);
+        }
+        notes.push(format!("binding    {name}"));
     }
 
     let mut restored_env = Vec::new();
@@ -888,7 +940,18 @@ fn truncate(s: &str, max: usize) -> String {
 /// abbreviations, functions, options); it never re-runs commands. The restored
 /// journal is marked consumed so it isn't offered twice.
 pub fn builtin_resume(args: &[String], state: &mut ShellState) -> CommandOutcome {
+    let preview = args
+        .first()
+        .is_some_and(|s| matches!(s.as_str(), "preview" | "--preview"));
+    let args = if preview { &args[1..] } else { args };
     let first = args.first().map(String::as_str);
+    if args.len() > 1 || (preview && first.is_some_and(|n| n.parse::<usize>().is_err())) {
+        return CommandOutcome::captured(
+            2,
+            vec![],
+            b"usage: resume [list | preview [N] | N]\n".to_vec(),
+        );
+    }
     let sessions = restorable_sessions();
 
     if matches!(first, Some("list" | "--list" | "-l")) {
@@ -927,7 +990,7 @@ pub fn builtin_resume(args: &[String], state: &mut ShellState) -> CommandOutcome
                 return CommandOutcome::captured(
                     2,
                     Vec::new(),
-                    format!("resume: unknown argument `{arg}` (usage: resume [list | N])\n")
+                    format!("resume: unknown argument `{arg}` (usage: resume [list | preview [N] | N])\n")
                         .into_bytes(),
                 );
             }
@@ -940,6 +1003,45 @@ pub fn builtin_resume(args: &[String], state: &mut ShellState) -> CommandOutcome
         };
         return CommandOutcome::captured(1, Vec::new(), message.into_bytes());
     };
+
+    if preview {
+        let session = &info.session;
+        let mut out = String::from("resume preview (no changes applied)\n");
+        if let Some(cwd) = &session.cwd {
+            out.push_str(&format!("  directory  {cwd:?}\n"));
+        }
+        for (kind, map) in [
+            ("export", &session.env),
+            ("local", &session.vars),
+            ("alias", &session.aliases),
+            ("abbreviation", &session.abbrs),
+            ("function", &session.funcs),
+        ] {
+            for (key, value) in map {
+                if !skip_key(key) {
+                    let action = if value.is_some() { "set" } else { "remove" };
+                    out.push_str(&format!("  {action} {kind} {key:?}\n"));
+                }
+            }
+        }
+        for (key, b) in &session.bindings {
+            if !skip_key(key) && key != "AGSH_CONFINE" {
+                let action = if b.value.is_some() { "set" } else { "unset" };
+                out.push_str(&format!(
+                    "  {action} {key:?}  exported={} integer={}\n",
+                    b.exported, b.integer
+                ));
+            }
+        }
+        for (key, on) in &session.opts {
+            out.push_str(&format!("  option {key:?} {on}\n"));
+        }
+        out.push_str(&format!(
+            "  {} background jobs recorded, liveness unverified. No commands will run.\n",
+            session.jobs.len()
+        ));
+        return CommandOutcome::captured(0, out.into_bytes(), vec![]);
+    }
 
     let notes = apply_session(&info.session, state);
 
@@ -1075,6 +1177,47 @@ mod tests {
             folded.env.get("DEPLOY_ENV")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "manual release timing, no machine-specific threshold"]
+    fn profile_snapshot_diff() {
+        let mut state = ShellState::from_current_process();
+        for n in [0, 1000, 10000] {
+            for index in 0..n {
+                state.set_var(format!("AGSH_BENCH_{index}"), "value");
+            }
+            let old = StateSnapshot::of(&state);
+            let start = std::time::Instant::now();
+            for _ in 0..50 {
+                std::hint::black_box(diff_snapshots(&old, &StateSnapshot::of(&state)));
+            }
+            eprintln!(
+                "{n} extra locals: {:?} per snapshot + diff",
+                start.elapsed() / 50
+            );
+        }
+    }
+
+    #[test]
+    fn versioned_bindings_restore_attributes_without_replaying_secrets() {
+        let mut state = ShellState::from_current_process();
+        let before = StateSnapshot::of(&state);
+        state.mark_exported("AGSH_TEST_LATER");
+        state.mark_integer("AGSH_TEST_COUNT");
+        state.set_var("AGSH_TEST_COUNT", "7");
+        state.export_var("AGSH_TEST_TOKEN", "canary");
+        let delta = diff_snapshots(&before, &StateSnapshot::of(&state));
+        assert!(!format!("{delta:?}").contains("canary"));
+        let mut fresh = ShellState::from_current_process();
+        fresh.export_var("AGSH_TEST_LATER", "inherited");
+        apply_session(&fold_session(&delta), &mut fresh);
+        assert!(fresh.is_integer("AGSH_TEST_COUNT"));
+        assert_eq!(fresh.lookup("AGSH_TEST_COUNT"), Some("7"));
+        assert!(fresh.is_exported("AGSH_TEST_LATER"));
+        assert_eq!(fresh.lookup("AGSH_TEST_LATER"), None);
+        fresh.set_var("AGSH_TEST_LATER", "after");
+        assert_eq!(fresh.exported_env()["AGSH_TEST_LATER"], "after");
     }
 
     #[test]

@@ -16,8 +16,9 @@ human_default = "raw"
 
 [storage]
 store_raw = true
-# Reserved in 0.2: parsed for forward compatibility, but age-based deletion is
-# not enforced. Active retention is bounded by file count and total bytes.
+# Age expiry also affects existing traces. Preview first with agtrace prune --dry-run.
+# File count and byte caps are independent of this switch.
+expire_raw = false
 raw_retention = "14d"
 # Combined persisted stdout + stderr per command. b/kb/mb/gb use binary units;
 # values above the hard 1 GiB ceiling are clamped.

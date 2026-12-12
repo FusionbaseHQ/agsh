@@ -43,6 +43,63 @@ class Development(unittest.TestCase):
         return subprocess.run([program, *args], env=self.env, cwd=self.cwd,
                               input=data, capture_output=True, timeout=15, **kw)
 
+    def test_retention(self):
+        root = Path(self.env["AGSH_TRACE_DIR"])
+        config = self.cwd / "token.toml"
+        self.env["AGSH_TOKEN_CONFIG"] = str(config)
+
+        def configure(age, enabled):
+            config.write_text(f'[storage]\nraw_retention = "{age}"\nexpire_raw = {enabled}\n')
+
+        def seed(name, age):
+            path = root / name
+            path.write_bytes(b"canary")
+            path.chmod(0o600)
+            os.utime(path, (time.time() - age,) * 2)
+            return path
+
+        old = seed("1_cmd_0000000000000001.out", 86400 * 20)
+        future = seed("1_cmd_0000000000000002.out", -86400)
+        unrelated = seed("1_cmd_invalid.err", 86400 * 20)
+        link = root / "1_cmd_0000000000000001.err"
+        link.symlink_to(unrelated)
+        self.invoke("--output", "semantic", "-c", "echo fresh", check=True)
+        self.assertTrue(old.exists())
+        for age in ("0d", "oops", "9999999999999999999d"):
+            configure(age, "true")
+            self.assertNotEqual(self.invoke("-c", "agtrace prune --apply").returncode, 0)
+        configure("14d", "false")
+        self.assertIn(b"eligible=1", self.invoke("-c", "agtrace storage", check=True).stdout)
+        self.assertNotEqual(self.invoke("-c", "agtrace prune --apply").returncode, 0)
+        configure("14d", "true")
+        self.assertIn(old.name.encode(), self.invoke("-c", "agtrace prune --dry-run", check=True).stdout)
+        before = set(root.iterdir())
+        for cmd in ("agtrace storage", "agtrace prune --dry-run"):
+            self.invoke("--output", "semantic", "-c", cmd, check=True)
+            self.assertEqual(set(root.iterdir()), before)
+        with old.open("rb") as reader:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(lambda _: self.invoke("-c", "agtrace prune --apply"), range(2)))
+            self.assertEqual([r.returncode for r in results], [0, 0])
+            self.assertFalse(old.exists())
+            self.assertEqual(reader.read(), b"canary")
+        seed(old.name, 86400 * 20)
+        self.invoke("--output", "semantic", "-c", "echo fresh", check=True)
+        self.assertFalse(old.exists())
+        self.assertTrue(link.is_symlink() and future.exists() and unrelated.exists())
+
+    def test_private_launch(self):
+        for arg in ("--keep", "--attach"):
+            self.assertIn(b"private", self.invoke("--private", arg).stderr)
+        for cmd in ("keep list", "sessions", "agjob true", "resume", "agtrace storage"):
+            self.assertIn(b"private", self.invoke("--private", "-c", cmd).stderr)
+        r = self.invoke("--private", "-c", "echo ok | cat; echo yes >result")
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, b"ok\n", b""))
+        self.assertEqual((self.cwd/"result").read_bytes(), b"yes\n")
+        self.invoke("--private", "--output", "semantic", "-c", "echo private", check=True)
+        self.assertEqual(list(Path(self.env["AGSH_TRACE_DIR"]).iterdir()), [])
+
     def test_function_entry_points(self):
         source = b"f () {\n  echo ok\n}\nf\n"
         (self.cwd / "sample").write_bytes(source)

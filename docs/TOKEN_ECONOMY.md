@@ -148,8 +148,30 @@ Truncated, unavailable, and disabled streams are reported distinctly with
 status 2, never as a missing reference. The legacy allocating resolver is also
 capped at 16 MiB and marks a larger returned prefix as truncated.
 
-The `[storage].raw_retention` duration is reserved and is not yet enforced; file
-count pruning remains the active age/retention mechanism.
+### Trace expiry
+
+Age expiry defaults off, including on upgrade. Count and byte caps continue
+to apply independently. To inspect an existing store in an ordinary shell,
+run `agtrace storage`, then `agtrace prune --dry-run`. The latter lists
+eligible stream filenames and byte counts without reading contents. Neither
+operation records its own preview as a new trace, even in semantic mode.
+
+Set `[storage] expire_raw = true` to permit expiry. The next persistent
+capture checks existing files before writing. `agtrace prune --apply`
+performs the same check immediately. Each check uses the current wall clock
+and each stream's modification time. A duration is a positive integer in
+seconds, minutes, hours or days (suffix `s`, `m`, `h`, `d`). The default is
+`14d`. Invalid or overflowing durations prevent age deletion. A future
+timestamp is skipped. A large forward clock change can make files eligible.
+
+The scan is limited to 32,768 directory entries. `partial=true` means there
+may be more. Only owned, private, single-link regular files with an exact
+agsh trace name qualify. Symlinks, active spool names and unrelated files
+are excluded. The scan uses a no-follow directory descriptor and rechecks
+file identity before unlinking. An open reader keeps its descriptor. An
+expired path may no longer be opened. Concurrent capture or pruning can
+change the result between inspection and deletion. This does not prune
+history, session journals, third-party transcripts or broker logs.
 
 ## Reduction pipeline
 

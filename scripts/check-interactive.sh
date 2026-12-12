@@ -4,3 +4,4 @@
 set -eu
 cargo build
 python3 tests/interactive/run.py
+python3 tests/workflows/terminal.py

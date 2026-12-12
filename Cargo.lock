@@ -70,6 +70,7 @@ dependencies = [
  "agsh-render",
  "agsh-store",
  "agsh-style",
+ "nix",
  "regex",
  "rustix",
  "serde",

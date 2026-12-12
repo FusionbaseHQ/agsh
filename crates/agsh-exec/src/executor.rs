@@ -1628,6 +1628,9 @@ impl Executor {
             )?;
             Ok(outcome)
         });
+        if top_level {
+            state.set_trace_maintenance(false);
+        }
         state.leave_exec();
         cleanup_new_proc_sub_temps(state, inherited_proc_sub_temps);
         let outcome = result?;
@@ -2154,6 +2157,23 @@ fn run_background_item(
     state: &ShellState,
 ) -> Result<CommandOutcome, ShellError> {
     let source = item_source(graph, item);
+    let (child, _) = launch_job_shell(&source, state, false)?;
+    let pid = child.id();
+    state.set_last_bg_pid(pid);
+    let (id, _pgid) = state.register_job(child, source);
+    let notice = if io::stderr().is_terminal() {
+        format!("[{id}] {pid}\n").into_bytes()
+    } else {
+        Vec::new()
+    };
+    Ok(CommandOutcome::captured(0, Vec::new(), notice))
+}
+
+fn launch_job_shell(
+    source: &str,
+    state: &ShellState,
+    foreground: bool,
+) -> Result<(Child, UnixStream), ShellError> {
     let snapshot = state.encode_background_snapshot()?;
     if snapshot.len() > BACKGROUND_SNAPSHOT_MAX_BYTES {
         return Err(ShellError::execution(format!(
@@ -2165,12 +2185,21 @@ fn run_background_item(
     handoff.set_write_timeout(Some(BACKGROUND_SNAPSHOT_TIMEOUT))?;
     let exe = std::env::current_exe()?;
     let mut command = Command::new(exe);
+    if state.is_private() {
+        command.arg("--private");
+    }
+    if state.controls_terminal() {
+        command.arg("--job-tty");
+        if foreground {
+            command.arg("--job-status");
+        }
+    }
     command
         .arg("--output")
         .arg("raw")
         .arg("--background-state-stdin")
         .arg("-c")
-        .arg(&source);
+        .arg(source);
     command.current_dir(state.cwd());
     state.configure_child_env(&mut command);
     command.process_group(0);
@@ -2205,16 +2234,7 @@ fn run_background_item(
             "background state handoff failed: {error}"
         )));
     }
-    drop(handoff);
-    let pid = child.id();
-    state.set_last_bg_pid(pid);
-    let (id, _pgid) = state.register_job(child, source);
-    let notice = if io::stderr().is_terminal() {
-        format!("[{id}] {pid}\n").into_bytes()
-    } else {
-        Vec::new()
-    };
-    Ok(CommandOutcome::captured(0, Vec::new(), notice))
+    Ok((child, handoff))
 }
 
 fn stdio_for_capture_destination(destination: &CaptureDestination) -> io::Result<Stdio> {
@@ -5176,6 +5196,8 @@ fn install_confine_shims_in(
     Ok(dir)
 }
 
+mod shim_retention;
+
 const SHIM_GENERATION_ATTEMPTS: usize = 128;
 const SHIM_DIRECTORY_MODE: u32 = 0o700;
 const SHIM_FILE_MODE: u32 = 0o500;
@@ -5350,7 +5372,9 @@ fn build_shim_generation(
     kind: &str,
     definitions: &[(&str, &str)],
 ) -> io::Result<PathBuf> {
-    let directory = create_private_shim_directory(temp_base, kind)?;
+    let base = validate_shim_temp_parent(temp_base)?;
+    let stamped_kind = shim_retention::generation_kind(&base, kind);
+    let directory = create_private_shim_directory(&base, &stamped_kind)?;
     let result = definitions
         .iter()
         .try_for_each(|(name, content)| create_executable_shim(&directory, name, content));
@@ -8585,7 +8609,9 @@ fn run_external(
         &invocation.redirections,
         &mut redirection_context,
     )?;
-    configure_cancellable_shell_stage_child(&mut command);
+    if !state.terminal_worker {
+        configure_cancellable_shell_stage_child(&mut command);
+    }
     // The command owns all writer duplicates now. Dropping the parent's routing
     // copies is required for the capture readers to observe EOF after child exit.
     drop(ordered_sinks.take());
@@ -8945,6 +8971,23 @@ fn run_external(
         }
         Ok(outcome)
     } else {
+        if state.controls_terminal() && !cancellable_shell_stage() {
+            command.process_group(0);
+            let mut child = spawn_external_command(&mut command, spawn_path)?;
+            // A stopped reader may leave a large here-document blocked.
+            // Keep the writer independent of the terminal wait.
+            if let (Some(input), Some(mut stdin)) = (stdin_data, child.stdin.take()) {
+                let input = input.to_vec();
+                if let Err(error) = std::thread::Builder::new().spawn(move || {
+                    let _ = stdin.write_all(&input);
+                }) {
+                    terminate_child(&mut child);
+                    return Err(error.into());
+                }
+            }
+            let (code, _) = state.foreground_children(vec![child], invocation.argv.join(" "))?;
+            return Ok(CommandOutcome::captured(code, Vec::new(), Vec::new()));
+        }
         let mut child = spawn_external_command(&mut command, spawn_path)?;
         if stdin_is_piped {
             if let (Some(input), Some(mut stdin)) = (stdin_data, child.stdin.take()) {
@@ -8973,6 +9016,52 @@ fn run_pipeline(
     stream_raw_to_parent: bool,
 ) -> Result<CommandOutcome, ShellError> {
     validate_pipeline_redirection_descriptors(pipeline)?;
+
+    // Worker threads cannot be suspended independently of the prompt. Run a
+    // mixed pipeline in a single foreground process group, preserving the
+    // parent's native last-stage semantics for read, loops and functions.
+    if state.controls_terminal()
+        && state.is_top_level_execution()
+        && stream_raw_to_parent
+        && !options.output_mode.should_capture()
+        && inherited_capture_routing().is_default()
+        && pipeline.commands.len() > 1
+        && pipeline.commands.iter().all(|c| {
+            !c.redirections
+                .iter()
+                .any(|r| r.mode == RedirectionMode::HereDoc)
+        })
+        && !command_invocation_accepts_streaming_stdin(pipeline.commands.last().unwrap(), state)
+        && pipeline
+            .commands
+            .iter()
+            .any(|c| command_invocation_accepts_streaming_stdin(c, state))
+    {
+        if let (Some(first), Some(last)) = (
+            pipeline.commands[0].span,
+            pipeline.commands.last().unwrap().span,
+        ) {
+            if let Some(source) = graph.source.get(first.start..last.end) {
+                let (child, socket) = launch_job_shell(source, state, true)?;
+                let (code, _) = state.foreground_children(vec![child], source.to_owned())?;
+                // A stopped job still owns its socket. Never block the prompt.
+                socket.set_nonblocking(true)?;
+                let mut reply = String::new();
+                let _ = socket.take(8192).read_to_string(&mut reply);
+                let mut codes: Vec<i32> = reply
+                    .split_whitespace()
+                    .filter_map(|s| s.parse().ok())
+                    .collect();
+                if codes.len() != pipeline.commands.len() {
+                    codes = vec![code];
+                }
+                record_pipestatus(state, &codes);
+                let mut outcome = CommandOutcome::captured(code, Vec::new(), Vec::new());
+                apply_pipeline_negation(&mut outcome, pipeline.negated);
+                return Ok(outcome);
+            }
+        }
+    }
 
     if let Some(outcome) =
         try_run_streaming_mixed_shell_stage_pipeline(graph, pipeline, state, options)?
@@ -9971,6 +10060,7 @@ fn spawn_resolved_external_stage(
     stdin: ExternalStageStdin,
     inherit_stdout: bool,
     inherit_stderr: bool,
+    group: Option<i32>,
 ) -> Result<(Child, StreamingOutputReaders), ShellError> {
     let mut command = external_command(&resolved.path, &resolved.invocation.argv[1..])?;
     command.current_dir(state.cwd());
@@ -9987,6 +10077,9 @@ fn spawn_resolved_external_stage(
         inherit_stdout,
         inherit_stderr,
     )?;
+    if let Some(pgid) = group {
+        command.process_group(pgid);
+    }
     let child = spawn_external_command(&mut command, &resolved.path)?;
     Ok((child, output_readers))
 }
@@ -10347,6 +10440,8 @@ fn run_streaming_external_pipeline(
             stdin,
             inherit_raw_output && index == last_index,
             inherit_raw_output,
+            (inherit_raw_output && state.controls_terminal())
+                .then(|| children.first().map_or(0, |child| child.id() as i32)),
         ) {
             Ok(child) => child,
             Err(error) => {
@@ -10397,6 +10492,16 @@ fn run_streaming_external_pipeline(
 
     drop(previous_stdout);
 
+    if inherit_raw_output && state.controls_terminal() {
+        let label = commands
+            .iter()
+            .map(|stage| stage.invocation.argv.join(" "))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let (code, statuses) = state.foreground_children(children, label)?;
+        record_pipestatus(state, &statuses);
+        return Ok(CommandOutcome::captured(code, Vec::new(), Vec::new()));
+    }
     let mut last_exit_code = 0;
     let mut exit_codes = Vec::with_capacity(children.len());
     for (index, child) in children.iter_mut().enumerate() {
@@ -10442,7 +10547,7 @@ fn run_streaming_external_pipeline(
 
 fn run_live_streaming_mixed_shell_stage_pipeline(
     stages: &[ResolvedStreamingStage],
-    state: &ShellState,
+    state: &mut ShellState,
     options: &ExecutionOptions,
 ) -> Result<CommandOutcome, ShellError> {
     let bounded_capture = options.output_mode.should_capture()
@@ -10568,15 +10673,16 @@ fn run_live_streaming_mixed_shell_stage_pipeline(
         return Err(error);
     }
 
+    record_pipestatus(state, &exit_codes);
     materialized.finish(pipeline_exit_code(&exit_codes, state.pipefail()))
 }
 
 fn run_streaming_mixed_shell_stage_pipeline(
     stages: &[ResolvedStreamingStage],
-    state: &ShellState,
+    state: &mut ShellState,
     options: &ExecutionOptions,
 ) -> Result<CommandOutcome, ShellError> {
-    if !inherited_capture_routing().is_default() {
+    if state.terminal_worker || !inherited_capture_routing().is_default() {
         return run_live_streaming_mixed_shell_stage_pipeline(stages, state, options);
     }
     let last_index = stages.len().saturating_sub(1);
@@ -10616,7 +10722,8 @@ fn run_streaming_mixed_shell_stage_pipeline(
                 };
 
                 let (child, output_readers) =
-                    match spawn_resolved_external_stage(resolved, state, stdin, false, false) {
+                    match spawn_resolved_external_stage(resolved, state, stdin, false, false, None)
+                    {
                         Ok(child) => child,
                         Err(error) => {
                             terminate_running_streaming_stages(&mut running_stages, state);
@@ -10779,6 +10886,7 @@ fn run_streaming_mixed_shell_stage_pipeline(
     }
 
     let exit_code = pipeline_exit_code(&exit_codes, state.pipefail());
+    record_pipestatus(state, &exit_codes);
     let mut outcome = CommandOutcome::captured_with_exact(
         exit_code,
         stdout.preview,
@@ -10850,10 +10958,10 @@ fn run_streaming_external_shell_stage_pipeline(
     prefix: &[ResolvedExternalInvocation],
     shell_stages: &[CommandInvocation],
     suffix: &[ResolvedExternalInvocation],
-    state: &ShellState,
+    state: &mut ShellState,
     options: &ExecutionOptions,
 ) -> Result<CommandOutcome, ShellError> {
-    if !inherited_capture_routing().is_default() {
+    if state.terminal_worker || !inherited_capture_routing().is_default() {
         let stages = prefix
             .iter()
             .cloned()
@@ -11013,6 +11121,7 @@ fn run_streaming_external_shell_stage_pipeline(
     }
 
     let exit_code = pipeline_exit_code(&exit_codes, state.pipefail());
+    record_pipestatus(state, &exit_codes);
     let mut outcome = CommandOutcome::captured_with_exact(
         exit_code,
         stdout.preview,
@@ -11202,7 +11311,7 @@ fn spawn_external_prefix_for_shell_stage(
         };
 
         let (child, output_readers) =
-            match spawn_resolved_external_stage(resolved, state, stdin, false, false) {
+            match spawn_resolved_external_stage(resolved, state, stdin, false, false, None) {
                 Ok(child) => child,
                 Err(error) => {
                     terminate_children(&mut children);
@@ -11284,7 +11393,7 @@ fn spawn_external_suffix_from_shell_stage(
         };
 
         let (child, output_readers) =
-            match spawn_resolved_external_stage(resolved, state, stdin, false, false) {
+            match spawn_resolved_external_stage(resolved, state, stdin, false, false, None) {
                 Ok(child) => child,
                 Err(error) => {
                     terminate_children(&mut children);
@@ -11497,7 +11606,7 @@ fn run_streaming_external_prefix_to_final_read(
         };
 
         let (child, output_readers) =
-            match spawn_resolved_external_stage(resolved, state, stdin, false, false) {
+            match spawn_resolved_external_stage(resolved, state, stdin, false, false, None) {
                 Ok(child) => child,
                 Err(error) => {
                     terminate_children(&mut children);
@@ -11675,7 +11784,7 @@ fn run_streaming_external_prefix_to_final_shell_command(
         };
 
         let (child, output_readers) =
-            match spawn_resolved_external_stage(resolved, state, stdin, false, false) {
+            match spawn_resolved_external_stage(resolved, state, stdin, false, false, None) {
                 Ok(child) => child,
                 Err(error) => {
                     terminate_children(&mut children);
@@ -17031,6 +17140,28 @@ mod tests {
         assert_eq!(state.lookup("PATH"), Some("/original/path"));
         assert_eq!(state.lookup("SHELL"), Some("/original/shell"));
         assert!(std::fs::read_dir(&base).unwrap().next().is_none());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn stale_shims_require_a_proven_boot_change() {
+        let base = private_test_directory("shims-after-boot");
+        let current = "a".repeat(16);
+        let prior = "b".repeat(16);
+        let build = |stamp: &str| {
+            let path =
+                create_private_shim_directory(&base, &format!("intercept-v2-{stamp}")).unwrap();
+            create_executable_shim(&path, "sh", "#!/bin/sh\n").unwrap();
+            path
+        };
+        let old = build(&prior);
+        let active = build(&current);
+        let changed = build(&prior);
+        std::os::unix::fs::symlink(active.join("sh"), changed.join("bash")).unwrap();
+        let legacy = create_private_shim_directory(&base, "intercept").unwrap();
+        shim_retention::prune(&base, "intercept", &current);
+        assert!(active.join("sh").is_file() && legacy.is_dir() && changed.join("sh").exists());
+        assert!(!old.exists());
         std::fs::remove_dir_all(base).unwrap();
     }
 

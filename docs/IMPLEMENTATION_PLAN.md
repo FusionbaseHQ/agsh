@@ -22,7 +22,7 @@ confinement and the authenticated agent server are not implemented. See
 | 1: command compatibility | Implemented with gaps | Resolver, PATH lookup/cache, `type`, `which`, `command`, `external`, and `builtin` | Continue differential compatibility work |
 | 2: expansion semantics | Substantial | Quoted segments, parameters, command/arithmetic substitution, brace/tilde/glob expansion, arrays, and many Bash extensions | POSIX certification and full Bash compatibility are not claimed |
 | 3: processes and terminal | Substantial | Pipelines, redirects, background jobs, signals, PTYs, and the persistent keep broker | More adversarial descriptor/job-control coverage and cross-platform soak testing |
-| 4: token-economy output | Implemented for foreground capture with bounded retention | Seven output modes, exact raw stream separation, capped disk traces, semantic compactors, TOML rules, and budgets | Add ordered durable async capture; enforce the currently declarative duration-based retention setting |
+| 4: token-economy output | Implemented for foreground capture with bounded retention | Seven output modes, exact raw stream separation, capped disk traces, semantic compactors, TOML rules, and budgets | Add ordered durable async capture and broader retention stress tests |
 | 5: agent protocol | Schema/codec only | Bounded JSONL codec and session path model | Authenticated server, operation dispatch, cancellation, ownership, Unix socket, approval store, and MCP adapter |
 | 6: security and sandboxing | Partial, macOS only | Deterministic risk/policy logic and fail-closed macOS Seatbelt presets | Linux Landlock/namespaces/seccomp/cgroups/network backend; approval persistence; minimal agent environment; adversarial isolation suite |
 | 7: terminal UX/performance | Partial | Native editor, history/completion, rendering, project index, session journal, and broker | Calibrate [timing targets](ROADMAP.md#proposed-performance-targets) on dedicated runners and expand terminal compatibility testing |
@@ -44,8 +44,10 @@ confinement and the authenticated agent server are not implemented. See
 - `declare` supports common attributes, but `+x`/`+r`, advanced function flags
   and filtering are incomplete; `declare -g` also cannot yet bypass a same-name
   local variable.
-- Crash-journal replay does not preserve exported-but-unset state or integer
-  attributes.
+- [Milestones 3 and 4](WORKFLOWS.md) cover interactive process groups,
+  private sessions, retention and crash recovery. New journals preserve
+  exported-but-unset scalars and integer attributes. Old records cannot
+  reconstruct attributes they never stored.
 - Session-journal appends are bounded and tolerate malformed records, but are
   not synchronously flushed at every command boundary; abrupt power loss can
   lose recent deltas that had not reached durable storage.
@@ -135,10 +137,10 @@ confinement and the authenticated agent server are not implemented. See
   The collector must write private bounded data/metadata files, record
   direct-child status and truncation, and attach durable job-log references to
   the parent observation without injecting text into command stdout/stderr.
-- `jobs`, `wait`, and process-group signaling are implemented, including PID
-  operands and signal exit status. Full interactive terminal job control is not:
-  `fg`/`bg` do not yet perform `tcsetpgrp` handoff or complete stopped-process
-  tracking, so they must not be presented as mature Bash-equivalent job control.
+- Raw interactive external commands and pipelines get terminal foreground
+  process groups. `fg`, `bg`, `jobs` and `wait` track stopped and completed jobs.
+  The [tested routes](WORKFLOWS.md#job-control) exclude general suspension
+  of in-process builtins, final shell readers and observation-mode capture.
 - Input process substitution (`<(...)`) is synchronous and private-temp-file
   backed. It preserves finite output exactly, but does not provide Bash's
   concurrent `/dev/fd` behavior; it fails explicitly if the shared raw-capture
@@ -166,8 +168,8 @@ confinement and the authenticated agent server are not implemented. See
   files are excluded, restore overwrites tracked files below the cwd, and Git
   subprocess capture/time limits can make the operation fail explicitly.
 - `[storage] max_raw_per_command` is a shared stdout/stderr ceiling and
-  `store_raw = false` suppresses persistence. `[storage] raw_retention` remains
-  reserved; persisted traces are currently retained by bounded file count.
+  `store_raw = false` suppresses persistence. File count and byte caps remain
+  active. Age expiry [requires explicit opt-in](TOKEN_ECONOMY.md#trace-expiry).
 - macOS confinement relies on the platform's deprecated `sandbox-exec` surface;
   it needs regression testing on every OS version the project advertises.
 

@@ -144,7 +144,8 @@ Raw persistence is configured in `~/.config/agsh/token.toml`:
 [storage]
 store_raw = true
 max_raw_per_command = "100mb" # combined stdout+stderr; b/kb/mb/gb are binary
-raw_retention = "14d"         # reserved; duration pruning is not implemented
+raw_retention = "14d"         # positive integer followed by s, m, h or d
+expire_raw = false            # enable age expiry separately, including old files
 ```
 
 The per-command value is clamped to a hard 1 GiB ceiling. Capture continues
@@ -155,6 +156,13 @@ to 2 GiB and, by default, 512 files (roughly 256 commands); oldest files are
 reaped after each write when either bound is exceeded. `AGSH_TRACE_DIR_CAP`
 overrides the count but is clamped to 4,096 and cannot bypass the byte ceiling.
 Old references can expire.
+
+**Migration advice**. Existing `raw_retention` values alone never enable age
+expiry. Use `agtrace storage` to inspect counts and `agtrace prune --dry-run`
+to see eligible filenames and sizes. Setting `expire_raw = true` allows
+removal of **existing** eligible streams at the next persistent capture or
+on `agtrace prune --apply`. Review the preview before enabling it.
+[Expiry details](TOKEN_ECONOMY.md#trace-expiry) cover scope and limits.
 
 Relative `AGSH_TRACE_DIR` values are anchored to the shell's startup directory;
 persisted references are absolute and do not move after `cd`. Trace persistence
@@ -270,6 +278,7 @@ the same-UID trust boundary.
 
 | Variable            | Effect                                                    |
 | ------------------- | -------------------------------------------------------- |
+| `AGSH_PRIVATE`      | launch with `1` for [private sessions](SESSIONS.md#private-sessions), equivalent to `--private` |
 | `AGSH_OUTPUT_MODE`  | default output mode for the session                       |
 | `AGSH_INTERCEPT`    | route the agent's `bash`/`sh`/… through agsh (mode name; off by default) |
 | `AGSH_TRUST_FILE`   | override the private project-`.env` trust database path   |

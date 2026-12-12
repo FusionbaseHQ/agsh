@@ -12,6 +12,7 @@ readme.workspace = true
 publish.workspace = true
 
 [dependencies]
+nix = { version = "0.25.1", default-features = false, features = ["signal"] }
 agsh-broker = { path = "../agsh-broker" }
 agsh-compat = { path = "../agsh-compat" }
 agsh-core = { path = "../agsh-core" }

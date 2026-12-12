@@ -53,6 +53,9 @@ struct CliOptions {
     attach: Option<Option<String>>,
     /// Internal, bounded stdin state handoff for a POSIX asynchronous subshell.
     background_state_stdin: bool,
+    job_tty: bool,
+    job_status: bool,
+    private: bool,
     capture_drain_run: bool,
     show_help: bool,
     show_version: bool,
@@ -89,6 +92,17 @@ fn main() {
     if options.show_version {
         println!("agsh {}", env!("CARGO_PKG_VERSION"));
         return;
+    }
+
+    let private = options.private || std::env::var("AGSH_PRIVATE").as_deref() == Ok("1");
+    if private
+        && (options.keep_session
+            || options.attach.is_some()
+            || options.broker_launch
+            || options.broker_daemon)
+    {
+        eprintln!("agsh: persistent jobs are unavailable in a private session");
+        std::process::exit(2);
     }
 
     // Keep-broker plumbing (internal modes; see docs/SESSIONS.md). Handled
@@ -162,11 +176,35 @@ fn main() {
         agsh_exec::set_exec_launch_helper(exec_helper);
     }
     let mut state = ShellState::from_current_process();
+    // A foreground pipeline worker sends only its stage statuses over the
+    // existing state socket. This descriptor must never reach user programs.
+    let mut job_status = None;
     if options.background_state_stdin {
+        if options.job_status && options.job_tty {
+            let fd = std::os::fd::AsFd::as_fd(&std::io::stdin())
+                .try_clone_to_owned()
+                .unwrap_or_else(|error| {
+                    eprintln!("agsh: job status socket: {error}");
+                    std::process::exit(1);
+                });
+            job_status = Some(std::os::unix::net::UnixStream::from(fd));
+        }
         if let Err(error) = agsh_exec::restore_background_snapshot_stdin(&mut state) {
             eprintln!("agsh: background state: {error}");
             std::process::exit(1);
         }
+        if options.job_tty {
+            state.mark_terminal_worker();
+            if let Err(error) = std::fs::File::open("/dev/tty")
+                .and_then(|tty| rustix::stdio::dup2_stdin(&tty).map_err(Into::into))
+            {
+                eprintln!("agsh: job terminal: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if private {
+        state.make_private();
     }
     let mut executor = Executor::new().with_stdout_flush(true);
 
@@ -364,6 +402,12 @@ fn main() {
             Ok(code) => code,
             Err(error) => report_shell_error(&error),
         };
+        if let (Some(mut socket), Some(codes)) = (job_status, state.array("PIPESTATUS")) {
+            use std::io::Write;
+            if codes.len() <= 1024 {
+                let _ = socket.write_all(codes.join(" ").as_bytes());
+            }
+        }
         run_exit_trap(&mut executor, &mut state, &exec_options);
         std::process::exit(code);
     }
@@ -417,7 +461,10 @@ fn main() {
     // hooks, `mode:…`) into the live session. Gated on stdin being a TTY — `-c`,
     // script files, and piped input returned or are excluded above, so scripts and
     // the differential tests are never affected.
-    let detached_hint = agsh_exec::keep::request_detached_hint(&state);
+    if let Err(error) = state.enable_job_control() {
+        eprintln!("agsh: job control unavailable: {error}");
+    }
+    let detached_hint = (!private).then(|| agsh_exec::keep::request_detached_hint(&state));
     let mut session_recorder = None;
     if std::io::stdin().is_terminal() {
         // File-backed history is strictly interactive. Until this point the
@@ -477,7 +524,7 @@ fn main() {
             eprintln!("{notice}");
         }
 
-        if let Ok(hint) = detached_hint.try_recv() {
+        if let Some(hint) = detached_hint.as_ref().and_then(|hint| hint.try_recv().ok()) {
             eprintln!("{hint}");
         }
 
@@ -530,7 +577,11 @@ fn main() {
 
         // Shell integration: output-start mark + window title (running command).
         if integrate {
-            emit_osc(&format!("\x1b]133;C\x07\x1b]2;{}\x07", title_text(&line)));
+            if private || agsh_exec::sensitive_assignment(&line) {
+                emit_osc("\x1b]133;C\x07");
+            } else {
+                emit_osc(&format!("\x1b]133;C\x07\x1b]2;{}\x07", title_text(&line)));
+            }
         }
 
         // Flight recorder: journal the command line before it runs, so a session
@@ -896,6 +947,10 @@ fn run_exit_trap(executor: &mut Executor, state: &mut ShellState, options: &Exec
 /// shell-integration sequences let terminals navigate between prompts and show
 /// command status; they are only emitted on a TTY.
 fn shell_integration_prompt(state: &ShellState) {
+    if state.is_private() {
+        emit_osc("\x1b]133;A\x07");
+        return;
+    }
     let abs = state.cwd().display().to_string();
     let cwd = state
         .lookup("HOME")
@@ -1297,6 +1352,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<CliOptions, String> 
             }
             "--broker-daemon" => options.broker_daemon = true,
             "--broker-launch" => options.broker_launch = true,
+            "--private" => options.private = true,
+            "--job-status" => options.job_status = true,
+            "--job-tty" => options.job_tty = true,
             "--background-state-stdin" => options.background_state_stdin = true,
             "--capture-drain-run" => options.capture_drain_run = true,
             "--keep" => options.keep_session = true,
@@ -1340,7 +1398,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<CliOptions, String> 
 
 fn print_help() {
     println!(
-        "agsh - Aegis Shell\n\nUSAGE:\n  agsh [--output MODE] [--allow LIST] [--run COMMAND] [--rcfile FILE] [--norc] [-c COMMAND]\n  agsh --keep | --attach [ID]     kept sessions (survive the terminal; below)\n\nKEPT SESSIONS & JOBS (the keep broker):\n  agsh --keep         run this whole session under the per-user broker: closing\n                      the terminal (or losing SSH during standby) only DETACHES it\n  agsh --attach [ID]  reattach a detached session (newest, or by id)\n  keep -- CMD…        keep a single command instead (builtin; `help keep`)\n  Ctrl-]              detach key while attached\n\nSTARTUP:\n  interactive sessions source ~/.config/agsh/agshrc (or ~/.agshrc); --norc skips,\n  --rcfile FILE / $AGSH_RC picks another, $AGSH_NORC=1 disables\n\nINTERCEPTION (route the agent's own shell through agsh; off by default):\n  AGSH_INTERCEPT=compact agsh …   shim bash/sh/… to `agsh --observe` (real shell,\n                                  captured+rendered); nested shells pass through\n    :native  agsh interprets the command    :deep  also catch absolute-path\n    (instead of running the real shell)     /bin/bash + posix_spawn (preload)\n  toggle at runtime: `mode:intercept compact:deep` / `mode:intercept off`\n\nMODES:\n  raw | clean | compact | semantic | lossless-ref | silent | rich\n\nCONFINE (macOS kernel sandbox for a leaf payload; unsupported platforms fail closed):\n  confine read-only -- python x.py  deny writes/network/common credential paths\n  confine workspace -- ./build.sh   writes only within $PWD (+ a scratch dir)\n  confine offline -- npm test       network off; filesystem unchanged\n  confine convert -- ./batch.sh     exec-allowlist: may only exec `convert`\n  confine ls,df                     sticky command-name guardrail (not a sandbox)\n    --rw PATH  add a writable root    --net/--no-net  toggle network\n    --explain  show capabilities      --dry-run  print profile, don't run\n    --force    run a refused agent    --best-effort  non-security shim layer\n  leaf presets use sandbox-exec on macOS; Linux Landlock is planned. Credential\n  filtering is finite, not complete secret isolation. Self-managing agents\n  (claude, …) are refused — use their own tool-permission systems.\n\nAGSH TOOLS (ag-prefixed where a common CLI shares the name; bare otherwise):\n  agview FILE…   rich render (markdown, code, images)   agz DIR    frecent jump\n  agpatch        structured patch        agtrace/agtrust/agcontext/agmath/agjump\n  confine, peek, risk, snapshot, pty     stay bare (no common CLI conflict)\n  sessions       list/resume Claude & Codex sessions for this folder (sessions N)\n  agenv          view/set exported env vars; `agenv restore` re-applies exports\n                 recorded in history (spaced `export XYZ = 123` works too)\n  mode:output M  set the session default output mode\n\nMODE SELECTION (highest priority first):\n  per-command wrapper   semantic git diff\n  --output flag         agsh --output compact -c 'pytest -q'\n  mode builtin          mode:output compact   (session default; `mode` shows all)\n  AGSH_OUTPUT_MODE env  AGSH_OUTPUT_MODE=semantic agsh -c 'cargo test'\n  ~/.config/agsh/token.toml  [mode] default = \"compact\"  (interactive sessions)\n  default               raw\n  (the config/`mode` default makes plain `ls` render like `compact ls`; it applies\n   to interactive sessions only — piped `agsh -c`/scripts stay raw unless an\n   explicit --output flag or AGSH_OUTPUT_MODE selects an observation mode)\n\nRICH RENDERING (human display, TTY only; raw bytes still pipe/redirect):\n  agview FILE...        render by type (markdown, JSON, CSV/TSV, diff, binary)\n  agview main.py        syntax-highlight source code (py, rs, js, ts, go, c, …)\n  agview image.png      show images inline (any terminal; crisp in iTerm2/Kitty)\n  AGSH_OUTPUT_MODE=rich  auto-render recognized command output\n\nTRACE:\n  successful `complete` captures are addressable via trace://<id>/...\n  agtrace               list recent captured commands\n  agtrace <id>          print up to 16 MiB; incomplete/unavailable returns status 2\n\nEXAMPLES:\n  agsh -c 'echo hello'\n  agsh --output semantic -c 'git status'\n  agview README.md\n  semantic git diff"
+        "agsh - Aegis Shell\n\nUSAGE:\n  agsh [--private] [--output MODE] [--allow LIST] [--run COMMAND] [--rcfile FILE] [--norc] [-c COMMAND]\n  agsh --keep | --attach [ID]     kept sessions (survive the terminal; below)\n\nKEPT SESSIONS & JOBS (the keep broker):\n  agsh --keep         run this whole session under the per-user broker: closing\n                      the terminal (or losing SSH during standby) only DETACHES it\n  agsh --attach [ID]  reattach a detached session (newest, or by id)\n  keep -- CMD…        keep a single command instead (builtin; `help keep`)\n  Ctrl-]              detach key while attached\n\nSTARTUP:\n  --private disables agsh history, journals, traces, titles and persistent jobs.\n  External tools and terminal scrollback have their own storage.\n  interactive sessions source ~/.config/agsh/agshrc (or ~/.agshrc); --norc skips,\n  --rcfile FILE / $AGSH_RC picks another, $AGSH_NORC=1 disables\n\nINTERCEPTION (route the agent's own shell through agsh; off by default):\n  AGSH_INTERCEPT=compact agsh …   shim bash/sh/… to `agsh --observe` (real shell,\n                                  captured+rendered); nested shells pass through\n    :native  agsh interprets the command    :deep  also catch absolute-path\n    (instead of running the real shell)     /bin/bash + posix_spawn (preload)\n  toggle at runtime: `mode:intercept compact:deep` / `mode:intercept off`\n\nMODES:\n  raw | clean | compact | semantic | lossless-ref | silent | rich\n\nCONFINE (macOS kernel sandbox for a leaf payload; unsupported platforms fail closed):\n  confine read-only -- python x.py  deny writes/network/common credential paths\n  confine workspace -- ./build.sh   writes only within $PWD (+ a scratch dir)\n  confine offline -- npm test       network off; filesystem unchanged\n  confine convert -- ./batch.sh     exec-allowlist: may only exec `convert`\n  confine ls,df                     sticky command-name guardrail (not a sandbox)\n    --rw PATH  add a writable root    --net/--no-net  toggle network\n    --explain  show capabilities      --dry-run  print profile, don't run\n    --force    run a refused agent    --best-effort  non-security shim layer\n  leaf presets use sandbox-exec on macOS; Linux Landlock is planned. Credential\n  filtering is finite, not complete secret isolation. Self-managing agents\n  (claude, …) are refused — use their own tool-permission systems.\n\nAGSH TOOLS (ag-prefixed where a common CLI shares the name; bare otherwise):\n  agview FILE…   rich render (markdown, code, images)   agz DIR    frecent jump\n  agpatch        structured patch        agtrace/agtrust/agcontext/agmath/agjump\n  confine, peek, risk, snapshot, pty     stay bare (no common CLI conflict)\n  sessions       list/resume Claude & Codex sessions for this folder (sessions N)\n  agenv          view/set exported env vars; `agenv restore` re-applies exports\n                 recorded in history (spaced `export XYZ = 123` works too)\n  mode:output M  set the session default output mode\n\nMODE SELECTION (highest priority first):\n  per-command wrapper   semantic git diff\n  --output flag         agsh --output compact -c 'pytest -q'\n  mode builtin          mode:output compact   (session default; `mode` shows all)\n  AGSH_OUTPUT_MODE env  AGSH_OUTPUT_MODE=semantic agsh -c 'cargo test'\n  ~/.config/agsh/token.toml  [mode] default = \"compact\"  (interactive sessions)\n  default               raw\n  (the config/`mode` default makes plain `ls` render like `compact ls`; it applies\n   to interactive sessions only — piped `agsh -c`/scripts stay raw unless an\n   explicit --output flag or AGSH_OUTPUT_MODE selects an observation mode)\n\nRICH RENDERING (human display, TTY only; raw bytes still pipe/redirect):\n  agview FILE...        render by type (markdown, JSON, CSV/TSV, diff, binary)\n  agview main.py        syntax-highlight source code (py, rs, js, ts, go, c, …)\n  agview image.png      show images inline (any terminal; crisp in iTerm2/Kitty)\n  AGSH_OUTPUT_MODE=rich  auto-render recognized command output\n\nTRACE:\n  successful `complete` captures are addressable via trace://<id>/...\n  agtrace               list recent captured commands\n  agtrace <id>          print up to 16 MiB; incomplete/unavailable returns status 2\n\nEXAMPLES:\n  agsh -c 'echo hello'\n  agsh --output semantic -c 'git status'\n  agview README.md\n  semantic git diff"
     );
 }
 

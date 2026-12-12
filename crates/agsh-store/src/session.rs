@@ -47,6 +47,14 @@ pub enum SessionEvent {
     Cwd {
         path: String,
     },
+    /// One atomic record for scalar attributes the original env/var events
+    /// cannot express, including an exported name with no value.
+    BindingV2 {
+        k: String,
+        v: Option<String>,
+        integer: bool,
+        exported: bool,
+    },
     /// Exported variable set or changed.
     Env {
         k: String,
@@ -508,6 +516,7 @@ pub struct RestorableSession {
     pub host: String,
     pub started_at: u64,
     pub cwd: Option<String>,
+    pub bindings: BTreeMap<String, ScalarBinding>,
     /// Exported-variable deltas (`None` = unset).
     pub env: BTreeMap<String, Option<String>>,
     /// Shell-local variable deltas (`None` = unset).
@@ -526,10 +535,18 @@ pub struct RestorableSession {
     pub clean_exit: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScalarBinding {
+    pub value: Option<String>,
+    pub integer: bool,
+    pub exported: bool,
+}
+
 impl RestorableSession {
     /// Whether the session recorded any state worth restoring.
     pub fn has_state(&self) -> bool {
         self.cwd.is_some()
+            || !self.bindings.is_empty()
             || !self.env.is_empty()
             || !self.vars.is_empty()
             || !self.aliases.is_empty()
@@ -541,6 +558,7 @@ impl RestorableSession {
     /// Rough count of state deltas, for the restore banner.
     pub fn delta_count(&self) -> usize {
         usize::from(self.cwd.is_some())
+            + self.bindings.len()
             + self.env.len()
             + self.vars.len()
             + self.aliases.len()
@@ -574,13 +592,35 @@ pub fn fold_session(events: &[SessionEvent]) -> RestorableSession {
                 let _ = cwd;
             }
             SessionEvent::Cwd { path } => s.cwd = Some(path.clone()),
+            SessionEvent::BindingV2 {
+                k,
+                v,
+                integer,
+                exported,
+            } => {
+                s.env.remove(k);
+                s.vars.remove(k);
+                s.bindings.insert(
+                    k.clone(),
+                    ScalarBinding {
+                        value: v.clone(),
+                        integer: *integer,
+                        exported: *exported,
+                    },
+                );
+            }
             SessionEvent::Env { k, v } => {
+                s.bindings.remove(k);
+                s.vars.remove(k);
                 s.env.insert(k.clone(), Some(v.clone()));
             }
             SessionEvent::Var { k, v } => {
+                s.bindings.remove(k);
+                s.env.remove(k);
                 s.vars.insert(k.clone(), Some(v.clone()));
             }
             SessionEvent::Unset { k } => {
+                s.bindings.remove(k);
                 // An unset only needs replaying if the key wasn't introduced by
                 // this same session (rc-file or inherited state); a set-then-unset
                 // within the session folds away to nothing.

@@ -461,6 +461,9 @@ fn assignment_value_builtin(command: &str) -> bool {
 }
 
 fn assignment_value_candidates(state: &ShellState, name: &str) -> Vec<Candidate> {
+    if state.is_private() || agsh_exec::is_sensitive_env_name(name) {
+        return Vec::new();
+    }
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for command in state
@@ -687,7 +690,7 @@ fn command_candidates(state: &ShellState) -> Vec<Candidate> {
     // (e.g. heredocs): they can't be inline-completed into a single-line buffer
     // and would break the dropdown layout.
     for cmd in state.history_recent(300).into_iter().rev() {
-        if cmd.contains('\n') || cmd.contains('\r') {
+        if cmd.contains('\n') || cmd.contains('\r') || agsh_exec::sensitive_assignment(&cmd) {
             continue;
         }
         if seen.insert(cmd.clone()) {
@@ -982,6 +985,19 @@ mod tests {
             .candidates
             .iter()
             .any(|c| c.value == "MONGO_USER" && c.kind == CandidateKind::Variable));
+    }
+
+    #[test]
+    fn credentials_are_never_suggested_from_history_or_the_environment() {
+        let mut state = ShellState::from_current_process();
+        state.export_var("BUILD_API_KEY", "environment-secret");
+        state.record_history("export BUILD_API_KEY=old-secret");
+        assert!(assignment_value_candidates(&state, "BUILD_API_KEY").is_empty());
+        assert_eq!(state.history_suggest("export BUILD_API_KEY="), None);
+        state.record_history("true;export API_TOKEN=old-secret");
+        assert!(!command_candidates(&state)
+            .iter()
+            .any(|c| c.value.contains("old-secret")));
     }
 
     #[test]

@@ -711,6 +711,9 @@ journal from being offered twice; resume is not transactional.
 agtrace — inspect the raw output captured in capturing modes (addressable as trace://).
 
   agtrace                       list recent captured commands
+  agtrace storage               inspect files, bytes and expiry eligibility
+  agtrace prune --dry-run       list files older than storage.raw_retention
+  agtrace prune --apply         expire files when storage.expire_raw is enabled
   agtrace <id>                  print up to 16 MiB of retained raw stdout
   agtrace <id> --head N         print the first N lines
   agtrace <id> --tail N         print the last N lines
@@ -854,6 +857,13 @@ pub fn run_builtin(
 ) -> Result<CommandOutcome, ShellError> {
     let name = invocation.command_name().unwrap_or_default();
     let args = &invocation.argv[1..];
+    if state.is_private() && matches!(name, "keep" | "agjob" | "sessions" | "resume" | "agtrace") {
+        return Ok(CommandOutcome::captured(
+            1,
+            Vec::new(),
+            format!("agsh: {name} is unavailable in a private session\n").into_bytes(),
+        ));
+    }
     match name {
         "cd" => builtin_cd(args, state),
         "pwd" => Ok(builtin_pwd(args, state)),
@@ -1272,6 +1282,28 @@ fn builtin_z(args: &[String], state: &mut ShellState) -> Result<CommandOutcome, 
 }
 
 fn builtin_trace(args: &[String], state: &ShellState) -> CommandOutcome {
+    if matches!(args.first().map(String::as_str), Some("storage" | "prune")) {
+        state.set_trace_maintenance(true);
+        let result = match args {
+            [cmd] if cmd == "storage" => state.trace_storage(false, false),
+            [cmd, flag] if cmd == "prune" && matches!(flag.as_str(), "--apply" | "--dry-run") => {
+                state.trace_storage(flag == "--apply", flag == "--dry-run")
+            }
+            _ => {
+                return CommandOutcome::captured(
+                    2,
+                    Vec::new(),
+                    b"usage: agtrace storage | agtrace prune --dry-run|--apply\n".to_vec(),
+                )
+            }
+        };
+        return match result {
+            Ok(report) => CommandOutcome::captured(0, report.into_bytes(), Vec::new()),
+            Err(e) => {
+                CommandOutcome::captured(1, Vec::new(), format!("agtrace: {e}\n").into_bytes())
+            }
+        };
+    }
     // `agtrace grep <pattern> <ref>` — search a captured trace for a bounded,
     // structured result instead of re-running the command or dumping the whole raw.
     if args.first().map(String::as_str) == Some("grep") {
@@ -3315,7 +3347,7 @@ fn builtin_jobs(args: &[String], state: &ShellState) -> CommandOutcome {
             );
         }
     }
-    let mut out = state.job_listing().join("\n");
+    let mut out = state.list_jobs(args).join("\n");
     if !out.is_empty() {
         out.push('\n');
     }
@@ -3323,38 +3355,37 @@ fn builtin_jobs(args: &[String], state: &ShellState) -> CommandOutcome {
 }
 
 fn builtin_fg(args: &[String], state: &ShellState) -> CommandOutcome {
-    let spec = args.first().map(String::as_str).unwrap_or("%+");
-    let Some(pgid) = state.job_pgid(spec) else {
-        return CommandOutcome::captured(
-            1,
-            Vec::new(),
-            format!("fg: {spec}: no such job\n").into_bytes(),
-        );
-    };
-    let _ = signal_process_group(pgid, Signal::CONT);
-    state.set_job_running(spec);
-    let code = state.wait_for_jobs(Some(spec)).unwrap_or(0);
-    CommandOutcome::captured(code, Vec::new(), Vec::new())
+    resume_job(args, state, true)
 }
 
 fn builtin_bg(args: &[String], state: &ShellState) -> CommandOutcome {
+    resume_job(args, state, false)
+}
+
+fn resume_job(args: &[String], state: &ShellState, foreground: bool) -> CommandOutcome {
     let spec = args.first().map(String::as_str).unwrap_or("%+");
-    let Some(pgid) = state.job_pgid(spec) else {
-        return CommandOutcome::captured(
+    let (name, status) = if foreground {
+        ("fg", state.foreground_job(spec))
+    } else {
+        ("bg", state.background_job(spec))
+    };
+    match status {
+        Some(code) => CommandOutcome::captured(code, Vec::new(), Vec::new()),
+        None => CommandOutcome::captured(
             1,
             Vec::new(),
-            format!("bg: {spec}: no such job\n").into_bytes(),
-        );
-    };
-    let _ = signal_process_group(pgid, Signal::CONT);
-    state.set_job_running(spec);
-    CommandOutcome::captured(0, Vec::new(), Vec::new())
+            format!("{name}: {spec}: no such job\n").into_bytes(),
+        ),
+    }
 }
 
 fn builtin_wait(args: &[String], state: &ShellState) -> CommandOutcome {
     if args.is_empty() {
-        state.wait_for_jobs(None);
-        return CommandOutcome::captured(0, Vec::new(), Vec::new());
+        return CommandOutcome::captured(
+            state.wait_for_jobs(None).unwrap_or(1),
+            Vec::new(),
+            Vec::new(),
+        );
     }
     let mut exit_code = 0;
     let mut err = String::new();

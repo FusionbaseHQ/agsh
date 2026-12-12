@@ -10,6 +10,16 @@ of the unsupported private development milestone.
 
 ## [Unreleased]
 
+### Added
+- Foreground terminal handoff for interactive raw jobs, Ctrl-Z, `fg`, `bg`,
+  stopped pipeline state and status filters for `jobs`.
+- `agsh --private`, `resume preview [N]` and journal records for integer
+  and exported-but-unset variables.
+- `agtrace storage` and `agtrace prune --dry-run` show potential age expiry.
+  Existing `raw_retention` settings remain inactive until you explicitly set
+  `[storage] expire_raw = true`. This enables removal of **existing** eligible
+  traces at the next capture or `agtrace prune --apply`.
+
 ### Changed
 - Align the tagged-release gates and documentation with the repository's public
   launch. Future publication remains fail-closed on an exact annotated tag,

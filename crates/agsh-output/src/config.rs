@@ -127,6 +127,8 @@ impl ModeConfig {
 pub struct StorageConfig {
     pub store_raw: bool,
     pub raw_retention: String,
+    /// Separate migration switch. Older configs already contain raw_retention.
+    pub expire_raw: bool,
     pub max_raw_per_command: String,
 }
 
@@ -135,12 +137,27 @@ impl Default for StorageConfig {
         Self {
             store_raw: true,
             raw_retention: "14d".to_string(),
+            expire_raw: false,
             max_raw_per_command: "100mb".to_string(),
         }
     }
 }
 
 impl StorageConfig {
+    pub fn retention_age(&self) -> Option<std::time::Duration> {
+        let age = self.raw_retention.trim();
+        let (digits, suffix) = age.split_at_checked(age.len().checked_sub(1)?)?;
+        let unit = match suffix {
+            "s" => 1,
+            "m" => 60,
+            "h" => 3600,
+            "d" => 86400,
+            _ => return None,
+        };
+        let seconds = digits.parse::<u64>().ok()?.checked_mul(unit)?;
+        (seconds > 0).then(|| std::time::Duration::from_secs(seconds))
+    }
+
     fn max_raw_bytes(&self) -> u64 {
         parse_byte_size(&self.max_raw_per_command)
             .unwrap_or(DEFAULT_MAX_RAW_BYTES)

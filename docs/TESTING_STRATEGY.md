@@ -15,7 +15,10 @@ scripts/check-interactive.sh
 workspace tests, Clippy with warnings denied, a locked build, development
 workflows, golden checks, the Bash differential suite and the POSIX `sh`
 differential suite. The interactive
-script builds the binary and runs the PTY emulator suite separately. On
+script builds the binary and runs the editor emulator and
+[controlling-terminal workflows](../tests/workflows/terminal.py). The latter
+use real process groups and private temporary directories. See
+[workflow verification](WORKFLOWS.md#reproduce) for a separate Vim probe. On
 Apple-silicon macOS, the main check also runs x86_64 raw-exec unit tests under
 Rosetta and verifies an x86_64 agsh can hand off to an arm64-only target; CI and
 release gates require the cross target instead of silently skipping it.

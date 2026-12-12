@@ -82,4 +82,6 @@ jobs:
       - name: POSIX vs sh
         run: python3 tests/differential/posix.py
       - name: interactive (PTY) tests
-        run: python3 tests/interactive/run.py
+        run: |
+          python3 tests/interactive/run.py
+          python3 tests/workflows/terminal.py
