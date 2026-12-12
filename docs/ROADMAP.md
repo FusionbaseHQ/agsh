@@ -9,8 +9,10 @@ This is a proposal for work after the 0.2 preview. The [implementation
 review](IMPLEMENTATION_REVIEW.md) contains timings, source links and nine
 reproducible cases (R1–R9). [Implementation status](IMPLEMENTATION_PLAN.md)
 describes what ships today. The [milestone report](SHELL_PERFORMANCE.md)
-records the shell changes and measurements for steps 1 and 2. Remaining
-interfaces and timing targets below are proposals.
+records the shell changes and measurements for steps 1 and 2.
+[Controlling work and project return](WORKFLOWS.md) records the verified
+scope and remaining limits for steps 3 and 4. The [shell parity study](SHELL_PARITY.md)
+lists twelve additional candidates from six projects. Those are proposals only.
 
 ## What to build first
 
@@ -396,7 +398,7 @@ behavior changes out of file moves. Profile reparsing of compound bodies and
 the first-pipeline clone before replacing either.
 
 Compatibility fixes need no executor refactor. Start with R7–R9 in the
-[first five pull requests](#first-five-pull-requests) and their follow-ups.
+[first five changes](#first-five-changes-covered-by-the-shell-tests) and their follow-ups.
 Use focused differential tests for the remaining issues.
 
 1. Centralize builtin metadata for dispatch, lookup, completion and help.

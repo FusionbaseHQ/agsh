@@ -28,7 +28,10 @@ and integrations for coding agents are optional.
 Try `agsh --norc --output raw` in one tab after [installing](#install-in-60-seconds).
 Use `exit` to return to your original shell. This skips the startup script
 and leaves your login shell unchanged. Interactive history and the
-[session journal](docs/SESSIONS.md) still record local state.
+[session journal](docs/SESSIONS.md) still record local state. Use
+`agsh --private --norc` for a session without agsh history, journal,
+persistent traces or kept jobs. Terminal scrollback and child programs can
+still keep their own records.
 
 ```console
 ~/api ❯ agsh --keep
@@ -43,6 +46,12 @@ agsh: kept session [k1] — closing this terminal only detaches it
   # → back inside k1: the same process is running and recent byte scrollback
   #   is replayed (full-screen applications repaint after resize)
 ```
+
+Press Ctrl-Z to suspend a foreground program, `jobs -s` to see stopped jobs
+and `fg` to resume. After a crash, `resume preview` shows what can be
+restored and `resume` applies that state without rerunning the command.
+[Project return and job control](docs/WORKFLOWS.md) covers the tested paths
+and limits.
 
 ## Why agsh?
 
@@ -280,7 +289,7 @@ redacted from observations by default (`[security]` in `token.toml`).
 
 Three independent layers (see [docs/SESSIONS.md](docs/SESSIONS.md)):
 
-1. **State journal** — every interactive session best-effort appends
+1. **State journal** — ordinary interactive sessions best-effort append
    cwd/env/alias/function deltas to a bounded JSONL journal; `resume` replays
    valid retained records. An optional
    startup banner (`[session] restore_banner = true`, off by default) points at
@@ -351,7 +360,7 @@ cargo test --workspace --locked
 python3 tests/checks/run.py tests/checks/*.agsh   # golden output checks
 python3 tests/differential/diff.py                # parity vs bash
 python3 tests/differential/posix.py               # parity vs sh
-python3 tests/interactive/run.py                  # PTY editor/completion/render
+scripts/check-interactive.sh                      # editor and controlling PTY workflows
 ```
 
 CI runs all of the above on Linux and macOS
@@ -392,6 +401,8 @@ decision.
 - [Implementation status](docs/IMPLEMENTATION_PLAN.md) — delivered phases, compatibility gaps, production priorities
 - [Roadmap](docs/ROADMAP.md) — proposed work for developers and agents, with dependencies and acceptance tests
 - [Implementation review](docs/IMPLEMENTATION_REVIEW.md) — original measurements and reproducible behavior
+- [Job control and returning to a project](docs/WORKFLOWS.md) — milestones 3 and 4
+- [Shell feature parity](docs/SHELL_PARITY.md) — research and potential follow-ups
 - [Compatibility and performance](docs/SHELL_PERFORMANCE.md) — current results, limits and how to repeat the tests
 - [Token economy](docs/TOKEN_ECONOMY.md) — output planes, budgets, retention, active vs reserved config
 - [Testing strategy](docs/TESTING_STRATEGY.md) — gates, isolation, regression ownership, remaining gaps
