@@ -173,9 +173,13 @@ fn main() {
     // Session default output mode, highest priority first:
     //   --output flag  >  AGSH_OUTPUT_MODE env  >  ~/.config/agsh/token.toml [mode]
     //   >  raw.
-    // The config default applies to INTERACTIVE sessions only (stdout is a TTY);
-    // non-interactive `agsh -c` / scripts stay raw unless a flag/env says otherwise,
-    // so piped output and the differential tests are never silently transformed.
+    // A caller can allocate a PTY for any invocation, including a script.
+    let interactive = options.command.is_none()
+        && options.script.is_none()
+        && options.run.is_none()
+        && options.observe.is_none()
+        && !options.background_state_stdin
+        && std::io::stdin().is_terminal();
     let output_mode = options
         .output_mode
         .or_else(|| {
@@ -185,8 +189,7 @@ fn main() {
         })
         .or_else(|| state.default_output_mode())
         .or_else(|| {
-            std::io::stdout()
-                .is_terminal()
+            (interactive && std::io::stdout().is_terminal())
                 .then(|| state.output_config().mode.interactive_default())
                 .flatten()
         })
@@ -390,7 +393,7 @@ fn main() {
     // script source. Execute it as one graph so multiline constructs and the
     // final command status behave exactly like a script file, without ever
     // entering the prompt/editor loop.
-    if !std::io::stdin().is_terminal() {
+    if !interactive {
         let source = match read_utf8_limited(
             std::io::stdin(),
             MAX_SHELL_SOURCE_BYTES,
@@ -414,6 +417,7 @@ fn main() {
     // hooks, `mode:…`) into the live session. Gated on stdin being a TTY — `-c`,
     // script files, and piped input returned or are excluded above, so scripts and
     // the differential tests are never affected.
+    let detached_hint = agsh_exec::keep::request_detached_hint(&state);
     let mut session_recorder = None;
     if std::io::stdin().is_terminal() {
         // File-backed history is strictly interactive. Until this point the
@@ -439,10 +443,6 @@ fn main() {
             if let Some(banner) = agsh_exec::journal::restore_banner(&state) {
                 eprintln!("{banner}");
             }
-        }
-        // Breadcrumb for kept sessions left running (never autostarts a broker).
-        if let Some(hint) = agsh_exec::keep::detached_sessions_hint(&state) {
-            eprintln!("{hint}");
         }
     }
 
@@ -475,6 +475,10 @@ fn main() {
         }
         for notice in notices {
             eprintln!("{notice}");
+        }
+
+        if let Ok(hint) = detached_hint.try_recv() {
+            eprintln!("{hint}");
         }
 
         // Shell integration: prompt-start mark + window title (cwd).

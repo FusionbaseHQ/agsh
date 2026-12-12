@@ -19,7 +19,11 @@ use crate::state::ShellState;
 use crate::CommandOutcome;
 
 /// Cap the Codex scan (date-bucketed, can be thousands) to the most recent files.
-const CODEX_SCAN_LIMIT: usize = 2000;
+const SCAN_LIMIT: usize = 2000;
+const SCAN_ENTRIES: usize = 32_768;
+const MAX_HEAD_BYTES: usize = 1024 * 1024;
+const SCAN_BYTES: usize = 64 * 1024 * 1024;
+type RecentFiles = std::collections::BinaryHeap<std::cmp::Reverse<(SystemTime, PathBuf)>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Agent {
@@ -151,7 +155,16 @@ fn find_claude(home: &Path, cwd: &str, all: bool, out: &mut Vec<Session>) {
     let Ok(dirs) = std::fs::read_dir(&projects) else {
         return;
     };
+    let mut remaining = SCAN_ENTRIES;
+    let mut budget = SCAN_BYTES;
     for d in dirs.flatten() {
+        if remaining == 0 || budget == 0 || out.len() >= SCAN_LIMIT {
+            break;
+        }
+        remaining -= 1;
+        if !d.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
         let name = d.file_name().to_string_lossy().into_owned();
         // The cwd's own dir, or a subfolder's dir (encoded + "-…"). Verified by the
         // real recorded cwd below, so the lossy encoding can't cause false matches.
@@ -162,6 +175,13 @@ fn find_claude(home: &Path, cwd: &str, all: bool, out: &mut Vec<Session>) {
             continue;
         };
         for f in files.flatten() {
+            if remaining == 0 || budget == 0 || out.len() >= SCAN_LIMIT {
+                break;
+            }
+            remaining -= 1;
+            if !f.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
             let p = f.path();
             if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
                 continue;
@@ -173,7 +193,7 @@ fn find_claude(home: &Path, cwd: &str, all: bool, out: &mut Vec<Session>) {
                 .metadata()
                 .and_then(|m| m.modified())
                 .unwrap_or(SystemTime::UNIX_EPOCH);
-            let head = read_head(&p, 80);
+            let head = read_head(&p, 80, &mut budget);
             let scwd = head
                 .iter()
                 .find_map(|r| r.get("cwd").and_then(Value::as_str))
@@ -201,14 +221,20 @@ fn find_claude(home: &Path, cwd: &str, all: bool, out: &mut Vec<Session>) {
 
 fn find_codex(home: &Path, cwd: &str, all: bool, out: &mut Vec<Session>) {
     let root = home.join(".codex/sessions");
-    let mut files: Vec<(PathBuf, SystemTime)> = Vec::new();
-    collect_jsonl(&root, &mut files);
-    files.sort_by_key(|f| std::cmp::Reverse(f.1));
-    files.truncate(CODEX_SCAN_LIMIT);
-    for (p, modified) in files {
+    let mut files = RecentFiles::new();
+    let mut remaining = SCAN_ENTRIES;
+    let mut budget = SCAN_BYTES;
+    collect_jsonl(&root, &mut files, &mut remaining, 0);
+    for std::cmp::Reverse((modified, p)) in files.into_sorted_vec() {
+        if budget == 0 {
+            break;
+        }
         // Cheap filter: only the first record (session_meta) has the cwd + id, so
         // read a single line per candidate; the full head is read only on a match.
-        let Some(meta) = read_first_record(&p).and_then(|r| r.get("payload").cloned()) else {
+        let Some(meta) = read_head(&p, 1, &mut budget)
+            .first()
+            .and_then(|r| r.get("payload").cloned())
+        else {
             continue;
         };
         let scwd = meta.get("cwd").and_then(Value::as_str).map(String::from);
@@ -228,55 +254,72 @@ fn find_codex(home: &Path, cwd: &str, all: bool, out: &mut Vec<Session>) {
             modified,
             // Read a bit deeper here (only for cwd-matched sessions): Codex prepends
             // the AGENTS.md context before the real first user prompt.
-            summary: codex_summary(&read_head(&p, 120)),
+            summary: codex_summary(&read_head(&p, 120, &mut budget)),
             file: p,
         });
     }
 }
 
-/// Parse just the first JSONL record (cheap cwd/id filter for Codex).
-fn read_first_record(path: &Path) -> Option<Value> {
-    use std::io::BufRead;
-    let file = std::fs::File::open(path).ok()?;
-    let mut line = String::new();
-    std::io::BufReader::new(file).read_line(&mut line).ok()?;
-    serde_json::from_str(&line).ok()
-}
-
-/// Recursively collect `*.jsonl` files with their mtimes.
-fn collect_jsonl(dir: &Path, out: &mut Vec<(PathBuf, SystemTime)>) {
+/// Keep only the newest files during traversal. A symlink never adds a
+/// subtree and a malformed deep tree cannot exhaust stack or open descriptors.
+fn collect_jsonl(dir: &Path, out: &mut RecentFiles, remaining: &mut usize, depth: usize) {
+    if depth > 12 || *remaining == 0 {
+        return;
+    }
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
     for e in rd.flatten() {
-        let Ok(ft) = e.file_type() else {
-            continue;
-        };
+        if *remaining == 0 {
+            break;
+        }
+        *remaining -= 1;
+        let Ok(ft) = e.file_type() else { continue };
         let p = e.path();
         if ft.is_dir() {
-            collect_jsonl(&p, out);
-        } else if p.extension().and_then(|x| x.to_str()) == Some("jsonl") {
-            let m = e
+            collect_jsonl(&p, out, remaining, depth + 1);
+        } else if ft.is_file() && p.extension().and_then(|x| x.to_str()) == Some("jsonl") {
+            let modified = e
                 .metadata()
                 .and_then(|m| m.modified())
                 .unwrap_or(SystemTime::UNIX_EPOCH);
-            out.push((p, m));
+            out.push(std::cmp::Reverse((modified, p)));
+            if out.len() > SCAN_LIMIT {
+                out.pop();
+            }
         }
     }
 }
 
-/// Parse the first `n` JSONL records of a session file.
-fn read_head(path: &Path, n: usize) -> Vec<Value> {
-    use std::io::BufRead;
-    let Ok(file) = std::fs::File::open(path) else {
+fn read_head(path: &Path, n: usize, budget: &mut usize) -> Vec<Value> {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::{BufRead, Read};
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let Ok(fd) = rustix::fs::open(path, flags, Mode::empty()) else {
         return Vec::new();
     };
-    std::io::BufReader::new(file)
-        .lines()
-        .take(n)
-        .map_while(Result::ok)
-        .filter_map(|l| serde_json::from_str(&l).ok())
-        .collect()
+    let file = std::fs::File::from(fd);
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Vec::new();
+    }
+    let limit = MAX_HEAD_BYTES.min(*budget);
+    let mut reader = std::io::BufReader::new(file.take(limit as u64));
+    let mut line = Vec::new();
+    let mut records = Vec::new();
+    for _ in 0..n {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                if let Ok(value) = serde_json::from_slice(&line) {
+                    records.push(value);
+                }
+            }
+        }
+    }
+    // Count read-ahead as well as parsed bytes.
+    *budget -= limit - reader.get_ref().limit() as usize;
+    records
 }
 
 fn claude_summary(head: &[Value]) -> String {
@@ -497,6 +540,33 @@ fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_limits_lines_files_and_symlinks() {
+        let root = std::env::temp_dir().join(format!("agsh-transcript-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("1.jsonl");
+        std::fs::write(
+            &file,
+            format!("{{}}\n{}\n{{}}\n", "x".repeat(MAX_HEAD_BYTES)),
+        )
+        .unwrap();
+        let mut budget = SCAN_BYTES;
+        assert_eq!(read_head(&file, 80, &mut budget).len(), 1);
+        assert_eq!(budget, SCAN_BYTES - MAX_HEAD_BYTES);
+        let link = root.join("link.jsonl");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(read_head(&link, 1, &mut budget).is_empty());
+        for i in 2..12 {
+            std::fs::write(root.join(format!("{i}.jsonl")), "{}\n").unwrap();
+        }
+        let mut files = std::collections::BinaryHeap::new();
+        let mut visited = 4;
+        collect_jsonl(&root, &mut files, &mut visited, 0);
+        assert_eq!(visited, 0);
+        assert!(files.len() <= 4);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn under_matches_dir_and_subdirs() {

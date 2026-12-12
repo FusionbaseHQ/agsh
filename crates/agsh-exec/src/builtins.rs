@@ -856,11 +856,7 @@ pub fn run_builtin(
     let args = &invocation.argv[1..];
     match name {
         "cd" => builtin_cd(args, state),
-        "pwd" => Ok(CommandOutcome::captured(
-            0,
-            format!("{}\n", state.cwd().display()).into_bytes(),
-            Vec::new(),
-        )),
+        "pwd" => Ok(builtin_pwd(args, state)),
         "export" => builtin_export(args, state),
         "unset" => builtin_unset(args, state),
         "set" => Ok(builtin_set(args, state)),
@@ -1121,7 +1117,48 @@ fn builtin_local(args: &[String], state: &mut ShellState) -> CommandOutcome {
     CommandOutcome::captured(exit_code, Vec::new(), err.into_bytes())
 }
 
+/// Consume -L/-P in order. A bare dash remains the OLDPWD operand.
+fn directory_options(mut args: &[String]) -> (bool, &[String]) {
+    let mut physical = false;
+    while let Some((flag, rest)) = args.split_first() {
+        if flag == "--" {
+            return (physical, rest);
+        }
+        let Some(opts) = flag.strip_prefix('-') else {
+            break;
+        };
+        if opts.is_empty() || !opts.bytes().all(|c| matches!(c, b'P' | b'L')) {
+            break;
+        }
+        physical = opts.ends_with('P');
+        args = rest;
+    }
+    (physical, args)
+}
+
+fn builtin_pwd(args: &[String], state: &ShellState) -> CommandOutcome {
+    let (physical, _) = directory_options(args);
+    let path = if physical {
+        match std::env::current_dir() {
+            Ok(path) => path,
+            Err(error) => {
+                return CommandOutcome::captured(
+                    1,
+                    vec![],
+                    format!("agsh: pwd: {error}\n").into_bytes(),
+                )
+            }
+        }
+    } else {
+        state.cwd().to_path_buf()
+    };
+    let mut bytes = path.as_os_str().as_encoded_bytes().to_vec();
+    bytes.push(b'\n');
+    CommandOutcome::captured(0, bytes, vec![])
+}
+
 fn builtin_cd(args: &[String], state: &mut ShellState) -> Result<CommandOutcome, ShellError> {
+    let (physical, args) = directory_options(args);
     let mut print_target = false;
     let target = match args.first().map(String::as_str) {
         Some("-") => {
@@ -1155,7 +1192,20 @@ fn builtin_cd(args: &[String], state: &mut ShellState) -> Result<CommandOutcome,
     };
     // Default to logical (-L) path handling like bash: normalize `.`/`..`
     // textually rather than resolving symlinks.
-    let logical = normalize_logical_path(&absolute);
+    let logical = if physical {
+        match absolute.canonicalize() {
+            Ok(path) => path,
+            Err(error) => {
+                return Ok(CommandOutcome::captured(
+                    1,
+                    vec![],
+                    format!("agsh: cd: {}: {error}\n", absolute.display()).into_bytes(),
+                ))
+            }
+        }
+    } else {
+        normalize_logical_path(&absolute)
+    };
     if let Err(error) = std::env::set_current_dir(&logical) {
         return Ok(CommandOutcome::captured(
             1,
@@ -3940,51 +3990,59 @@ fn builtin_type(args: &[String], state: &ShellState) -> Result<CommandOutcome, S
     let mut out = String::new();
     let mut err = String::new();
     let mut exit_code = 0;
+    let all = args.first().is_some_and(|flag| flag == "-a");
+    let args = if all { &args[1..] } else { args };
+    let args = if args.first().is_some_and(|flag| flag == "--") {
+        &args[1..]
+    } else {
+        args
+    };
     let resolver = Resolver::default();
     for arg in args {
+        let start = out.len();
         if state.function(arg).is_some() {
             out.push_str(&format!("{arg} is a function\n"));
-            continue;
+            if !all {
+                continue;
+            }
         }
-
         if let Some(value) = state.alias(arg) {
             out.push_str(&format!("{arg} is aliased to {value}\n"));
-            continue;
+            if !all {
+                continue;
+            }
         }
-
         if let Some(value) = state.abbreviation(arg) {
             out.push_str(&format!("{arg} is abbreviated to {value}\n"));
-            continue;
+            if !all {
+                continue;
+            }
         }
-
-        // Builtins take precedence at execution, so report them as such — using
-        // the authoritative `is_builtin` set rather than the resolver's narrower
-        // list (which omitted getopts/trap/local/…, so `type getopts` wrongly
-        // reported the external /usr/bin/getopts).
         if is_builtin(arg) {
             out.push_str(&format!("{arg} is an agsh builtin\n"));
-            continue;
+            if !all {
+                continue;
+            }
         }
-
-        match resolver.resolve(arg, state.lookup("PATH")) {
-            CommandResolution::Builtin(name) => {
-                out.push_str(&format!("{name} is an agsh builtin\n"))
+        let path = state.lookup("PATH");
+        let mut report = |candidate: PathBuf| {
+            out.push_str(&format!("{arg} is {}\n", candidate.display()));
+        };
+        if all && !arg.contains('/') {
+            for dir in path.unwrap_or_default().split(':') {
+                let candidate = PathBuf::from(if dir.is_empty() { "." } else { dir }).join(arg);
+                if agsh_compat::is_executable_file(&candidate) {
+                    report(candidate);
+                }
             }
-            CommandResolution::External(path) => {
-                out.push_str(&format!("{arg} is {}\n", path.display()))
-            }
-            CommandResolution::Function(name) => out.push_str(&format!("{name} is a function\n")),
-            CommandResolution::Alias(value) => {
-                out.push_str(&format!("{arg} is aliased to {value}\n"))
-            }
-            CommandResolution::Abbreviation(value) => {
-                out.push_str(&format!("{arg} is abbreviated to {value}\n"))
-            }
-            CommandResolution::Plugin(name) => out.push_str(&format!("{name} is an agsh plugin\n")),
-            CommandResolution::NotExecutable(_) | CommandResolution::NotFound(_) => {
-                err.push_str(&format!("agsh: type: {arg}: not found\n"));
-                exit_code = 1;
-            }
+        } else if let Some(CommandResolution::External(candidate)) =
+            resolver.resolve_external_only(arg, path)
+        {
+            report(candidate);
+        }
+        if out.len() == start {
+            err.push_str(&format!("agsh: type: {arg}: not found\n"));
+            exit_code = 1;
         }
     }
     Ok(CommandOutcome::captured(

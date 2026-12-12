@@ -27,8 +27,15 @@ pub const BACKGROUND_SNAPSHOT_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub const BACKGROUND_SNAPSHOT_READY: u8 = 0xa7;
 const MAX_READ_LINE_BYTES: usize = 1024 * 1024;
 
-/// Cache of PATH executable names, keyed by the `$PATH` value it was built from.
-type CommandNameCache = Arc<Mutex<Option<(String, std::collections::HashSet<String>)>>>;
+/// Advisory only. Real execution always checks the resolver.
+#[derive(Debug)]
+struct CommandNames {
+    path: String,
+    cwd: PathBuf,
+    updated: Instant,
+    names: Arc<Vec<String>>,
+}
+type CommandNameCache = Arc<Mutex<Option<CommandNames>>>;
 
 /// An activated project `.env`: its directory and one complete snapshot for
 /// each unique binding it touched, so leaving restores values and attributes.
@@ -1311,6 +1318,7 @@ struct GitCacheState {
     generation: u64,
 }
 
+const COMMAND_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 const GIT_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(1500);
 
 impl ShellState {
@@ -1332,6 +1340,29 @@ impl ShellState {
                 Err(key) => {
                     opaque_env.insert(key, value);
                 }
+            }
+        }
+        // A host launching agsh with an explicit cwd can leave PWD stale or
+        // absent. Keep a valid logical path (including a symlink) when supplied.
+        let cwd = env
+            .get("PWD")
+            .map(PathBuf::from)
+            .filter(|path| {
+                path == &cwd
+                    || (path.is_absolute()
+                        && path
+                            .components()
+                            .all(|c| !matches!(c, std::path::Component::ParentDir))
+                        && path.canonicalize().is_ok_and(|resolved| resolved == cwd))
+            })
+            .unwrap_or(cwd);
+        if cwd.is_absolute() {
+            if let Some(value) = cwd.to_str() {
+                opaque_env.remove(std::ffi::OsStr::new("PWD"));
+                env.insert("PWD".into(), value.into());
+            } else {
+                env.remove("PWD");
+                opaque_env.insert("PWD".into(), cwd.as_os_str().to_owned());
             }
         }
         let exported_vars = env
@@ -1828,39 +1859,50 @@ impl ShellState {
         Ok(Some(count))
     }
 
-    /// True if `name` resolves to a builtin, alias, function, or PATH executable.
-    /// The PATH executable set is cached and rebuilt only when `$PATH` changes,
-    /// so this is cheap enough to call per keystroke (e.g. for highlighting).
+    /// Never perform filesystem I/O on the highlighting path.
     pub fn is_command_name(&self, name: &str) -> bool {
-        if name.is_empty() {
-            return false;
-        }
-        if crate::builtins::is_builtin(name)
-            || name == "agview" // top-level rich-view sugar (handled in main)
+        crate::builtins::is_builtin(name)
             || self.aliases.contains_key(name)
             || self.functions.contains_key(name)
-        {
-            return true;
-        }
-        if name.contains('/') {
-            return Path::new(name).exists();
-        }
-        let path = self.lookup("PATH").unwrap_or("").to_string();
-        if let Ok(mut cache) = self.command_names.lock() {
-            let stale = cache.as_ref().map(|(p, _)| p != &path).unwrap_or(true);
-            if stale {
-                let set: std::collections::HashSet<String> =
-                    crate::suggest::path_executables(&path)
-                        .into_iter()
-                        .collect();
-                *cache = Some((path, set));
+            || self
+                .matching_command_names(false)
+                .is_some_and(|names| names.binary_search_by(|s| s.as_str().cmp(name)).is_ok())
+    }
+
+    pub fn cached_command_names(&self) -> Option<Arc<Vec<String>>> {
+        self.matching_command_names(true)
+    }
+
+    fn matching_command_names(&self, fresh_only: bool) -> Option<Arc<Vec<String>>> {
+        let cache = self.command_names.try_lock().ok()?;
+        cache
+            .as_ref()
+            .filter(|c| {
+                c.cwd == self.cwd()
+                    && c.path == self.lookup("PATH").unwrap_or("")
+                    && (!fresh_only || c.updated.elapsed() < COMMAND_CACHE_TTL)
+            })
+            .map(|c| Arc::clone(&c.names))
+    }
+
+    /// The worker needs only these two values and the advisory cache, never
+    /// a clone of the execution state or the user's environment.
+    pub fn command_scan(&self) -> impl FnOnce() -> Arc<Vec<String>> + Send + 'static {
+        let cwd = self.cwd().to_path_buf();
+        let path = self.lookup("PATH").unwrap_or("").to_owned();
+        let cache = Arc::clone(&self.command_names);
+        move || {
+            let names = Arc::new(crate::suggest::executables_in(&path, &cwd));
+            if let Ok(mut cache) = cache.lock() {
+                *cache = Some(CommandNames {
+                    cwd,
+                    path,
+                    updated: Instant::now(),
+                    names: Arc::clone(&names),
+                });
             }
-            return cache
-                .as_ref()
-                .map(|(_, set)| set.contains(name))
-                .unwrap_or(false);
+            names
         }
-        false
     }
 
     /// The most recent `n` commands with exit code + duration (newest last), for
@@ -1996,7 +2038,7 @@ impl ShellState {
     /// Duration of the most recently finalized command, for the prompt.
     pub fn last_duration_ms(&self) -> Option<u64> {
         self.history
-            .lock()
+            .try_lock()
             .ok()
             .and_then(|s| s.entries().last().map(|e| e.duration_ms))
     }
@@ -3518,9 +3560,14 @@ impl ShellState {
         entry.session_id = self.lookup("AGSH_SESSION").map(str::to_string);
         entry.output_mode = output_mode.map(|mode| mode.as_str().to_string());
         entry.command_family = command_family(&entry.command);
-        if let Some(git) = self.git_context() {
-            entry.git_root = Some(git.root.display().to_string());
-            entry.git_branch = git.branch;
+        // One-shot invocations keep only in-memory history. Never run Git to
+        // annotate history. Interactive entries only need root and HEAD.
+        let persistent = self.history.lock().is_ok_and(|s| s.is_file_backed());
+        if persistent {
+            if let Some((root, branch)) = agsh_index::project::git_identity(self.cwd()) {
+                entry.git_root = Some(root.display().to_string());
+                entry.git_branch = branch;
+            }
         }
         if let Ok(mut store) = self.history.lock() {
             store.push(entry);
@@ -3602,7 +3649,7 @@ impl ShellState {
     /// The most recent command beginning with `prefix`, for autosuggestion.
     pub fn history_suggest(&self, prefix: &str) -> Option<String> {
         self.history
-            .lock()
+            .try_lock()
             .ok()
             .and_then(|s| s.suggest(prefix).map(str::to_string))
     }
@@ -3617,6 +3664,13 @@ impl ShellState {
                     .cloned()
                     .collect()
             })
+            .unwrap_or_default()
+    }
+
+    pub fn history_snapshot(&self) -> history::HistorySnapshot {
+        self.history
+            .lock()
+            .map(|s| s.snapshot())
             .unwrap_or_default()
     }
 
@@ -4555,6 +4609,40 @@ mod background_snapshot_tests {
 mod git_cache_tests {
     use super::{GitContext, ShellState};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn editor_hints_do_not_wait_for_a_busy_store() {
+        let state = ShellState::from_current_process();
+        let _guard = state.history.lock().unwrap();
+        assert_eq!(state.last_duration_ms(), None);
+        assert!(state.history_suggest("ec").is_none());
+    }
+
+    #[test]
+    fn stale_command_scan_cannot_answer_for_another_cwd_or_path() {
+        let mut state = ShellState::from_current_process();
+        state.export_var("PATH", "/bin");
+        let old = state.command_scan();
+        state.set_cwd(std::env::temp_dir().join("another-project"));
+        old();
+        assert!(state.cached_command_names().is_none());
+        state.command_scan()();
+        assert!(state.is_command_name("sh"));
+        // Expiry requests a refresh on Tab or the next prompt. Pausing in
+        // the middle of typing should preserve the last valid highlighting.
+        state
+            .command_names
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .updated -= super::COMMAND_CACHE_TTL + Duration::from_secs(1);
+        assert!(state.cached_command_names().is_none());
+        assert!(state.is_command_name("sh"));
+        state.export_var("PATH", "/missing");
+        assert!(!state.is_command_name("sh"));
+        assert!(state.is_command_name("cd"));
+    }
 
     #[test]
     fn prompt_git_context_returns_before_a_slow_refresh() {

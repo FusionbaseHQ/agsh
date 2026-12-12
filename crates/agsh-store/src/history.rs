@@ -8,6 +8,7 @@
 
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -131,8 +132,8 @@ impl Default for HistoryQuery {
 }
 
 #[derive(Debug, Clone)]
-pub struct HistoryMatch {
-    pub entry: HistoryEntry,
+pub struct HistoryMatch<T = HistoryEntry> {
+    pub entry: T,
     /// 1-based position in the history file.
     pub index: usize,
     pub score: i64,
@@ -153,7 +154,7 @@ pub struct HistoryStats {
 /// In-memory history with optional JSONL persistence.
 #[derive(Debug)]
 pub struct HistoryStore {
-    entries: Vec<HistoryEntry>,
+    entries: Arc<Vec<HistoryEntry>>,
     path: Option<PathBuf>,
     max: usize,
     retained_bytes: usize,
@@ -509,7 +510,7 @@ fn create_rewrite_temp(path: &Path) -> io::Result<(PathBuf, std::fs::File)> {
 impl HistoryStore {
     pub fn in_memory() -> Self {
         Self {
-            entries: Vec::new(),
+            entries: Arc::default(),
             path: None,
             max: DEFAULT_MAX,
             retained_bytes: 0,
@@ -519,8 +520,8 @@ impl HistoryStore {
     /// Open a history store backed by `path`, loading existing entries (capped
     /// to the most recent `max`). A missing or unreadable file starts empty.
     ///
-    /// The file is streamed line-by-line (not slurped whole) and the in-memory
-    /// set is kept bounded during load, so a large log doesn't spike memory. If
+    /// A bounded complete window can be decoded in parallel. Larger logs
+    /// are streamed line by line with a cap on retained entries. If
     /// the on-disk log has grown well past the retained window it is compacted
     /// in place, so it cannot grow without bound across sessions.
     pub fn with_file(path: PathBuf, max: usize) -> Self {
@@ -535,7 +536,7 @@ impl HistoryStore {
         let rewrite_guard = try_lock_history(&path).ok();
         let loaded = Self::load_bounded(&path, max, load_limit);
         let store = Self {
-            entries: loaded.entries,
+            entries: Arc::new(loaded.entries),
             path: Some(path),
             max,
             retained_bytes: loaded.retained_bytes,
@@ -547,6 +548,52 @@ impl HistoryStore {
         }
         store
     }
+    /// For an ordinary, complete window, decode independent JSONL records
+    /// into disjoint slices in file order. Any questionable input takes the
+    /// streaming path below, including its corruption and compaction rules.
+    fn decode_window(text: &str, max: usize) -> Option<LoadedEntries> {
+        let capacity = max.min(MAX_HISTORY_MEMORY_BYTES / std::mem::size_of::<HistoryEntry>());
+        let lines: Vec<_> = text.split_inclusive('\n').take(capacity + 1).collect();
+        if lines.len() > capacity
+            || lines.len() < 1024
+            || std::mem::size_of::<HistoryEntry>() * lines.len() + text.len()
+                > MAX_HISTORY_MEMORY_BYTES
+            || lines.iter().any(|line| line.len() > MAX_HISTORY_LINE_BYTES)
+        {
+            return None;
+        }
+        let total = lines.len();
+        let mut entries = Vec::with_capacity(total);
+        entries.resize_with(total, || HistoryEntry::new("", "", 0));
+        let retained_bytes = std::thread::scope(|scope| {
+            let chunk_size = total.div_ceil(4);
+            let mut workers = Vec::new();
+            for (input, output) in lines.chunks(chunk_size).zip(entries.chunks_mut(chunk_size)) {
+                let worker = std::thread::Builder::new()
+                    .spawn_scoped(scope, move || {
+                        let mut bytes = 0;
+                        for (line, entry) in input.iter().zip(output) {
+                            *entry = serde_json::from_str(line.trim()).ok()?;
+                            bytes += history_entry_bytes(entry);
+                        }
+                        Some(bytes)
+                    })
+                    .ok()?;
+                workers.push(worker);
+            }
+            workers
+                .into_iter()
+                .map(|worker| worker.join().ok().flatten())
+                .sum::<Option<usize>>()
+        })?;
+        Some(LoadedEntries {
+            entries,
+            retained_bytes,
+            total,
+            needs_rewrite: false,
+        })
+    }
+
     /// Stream the (bounded) tail of `path` into memory. Shared by the
     /// file-attached constructor and [`load_entries_read_only`]; never writes.
     fn load_bounded(path: &Path, max: usize, load_limit: u64) -> LoadedEntries {
@@ -564,6 +611,18 @@ impl HistoryStore {
             // be amplified by a sparse/corrupt file or a writer that ignores the
             // lock. The first partial tail line is discarded before JSON parsing.
             let file_len = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+            if (1024 * 1024..=8 * 1024 * 1024).contains(&file_len) && file_len <= load_limit {
+                let mut text = String::with_capacity(file_len as usize);
+                if Read::by_ref(&mut file)
+                    .take(file_len)
+                    .read_to_string(&mut text)
+                    .is_ok()
+                {
+                    if let Some(window) = Self::decode_window(&text, max) {
+                        return window;
+                    }
+                }
+            }
             let start = file_len.saturating_sub(load_limit);
             let discard_partial_line = if start > 0 {
                 let mut previous = [0u8; 1];
@@ -582,7 +641,15 @@ impl HistoryStore {
                     needs_rewrite: false,
                 };
             }
-            let mut reader = BufReader::new(file).take(load_limit);
+            // Allocate once for a typical large history. Keep short or sparse
+            // files cheap and never reserve beyond the configured memory cap.
+            let expected = (file_len.min(load_limit) / 96) as usize;
+            entries.reserve(
+                expected
+                    .min(max)
+                    .min(MAX_HISTORY_MEMORY_BYTES / std::mem::size_of::<HistoryEntry>()),
+            );
+            let mut reader = BufReader::with_capacity(64 * 1024, file).take(load_limit);
             let mut buf: Vec<u8> = Vec::new();
             if start > 0 {
                 needs_rewrite = true;
@@ -659,7 +726,7 @@ impl HistoryStore {
         let _ = (|| -> io::Result<()> {
             ensure_parent_dir(path)?;
             let (temp, mut file) = create_rewrite_temp(path)?;
-            for entry in &self.entries {
+            for entry in self.entries.iter() {
                 let Ok(mut line) = serde_json::to_string(entry) else {
                     continue;
                 };
@@ -698,7 +765,7 @@ impl HistoryStore {
                 "# agsh: command omitted from history (exceeded {MAX_HISTORY_COMMAND_BYTES} bytes)"
             );
         }
-        self.entries.push(entry);
+        Arc::make_mut(&mut self.entries).push(entry);
         self.retained_bytes = self.retained_bytes.saturating_add(history_entry_bytes(
             self.entries.last().expect("just pushed"),
         ));
@@ -708,11 +775,11 @@ impl HistoryStore {
                 .iter()
                 .map(history_entry_bytes)
                 .fold(0usize, usize::saturating_add);
-            self.entries.drain(0..drop);
+            Arc::make_mut(&mut self.entries).drain(0..drop);
             self.retained_bytes = self.retained_bytes.saturating_sub(dropped);
         }
         trim_entries_to_bytes(
-            &mut self.entries,
+            Arc::make_mut(&mut self.entries),
             &mut self.retained_bytes,
             MAX_HISTORY_MEMORY_BYTES,
         );
@@ -722,7 +789,7 @@ impl HistoryStore {
     /// Finalize the most recent entry with its exit code and duration, then
     /// persist it (append to the JSONL file, if any).
     pub fn finalize_last(&mut self, exit_code: i32, duration_ms: u64) {
-        if let Some(entry) = self.entries.last_mut() {
+        if let Some(entry) = Arc::make_mut(&mut self.entries).last_mut() {
             entry.exit_code = Some(exit_code);
             entry.duration_ms = duration_ms;
             let snapshot = entry.clone();
@@ -780,7 +847,7 @@ impl HistoryStore {
 
     /// Clear the in-memory list (does not erase the persisted file).
     pub fn clear(&mut self) {
-        self.entries.clear();
+        self.entries = Arc::default();
         self.retained_bytes = 0;
     }
 
@@ -823,9 +890,41 @@ impl HistoryStore {
     /// Results are newest/relevance ranked and optionally de-duplicated by
     /// command text, keeping the newest matching occurrence as the display row.
     pub fn query(&self, query: &HistoryQuery, now: u64) -> Vec<HistoryMatch> {
+        self.snapshot()
+            .query(query, now)
+            .into_iter()
+            .map(|row| HistoryMatch {
+                entry: row.entry.clone(),
+                index: row.index,
+                score: row.score,
+                count: row.count,
+            })
+            .collect()
+    }
+
+    pub fn snapshot(&self) -> HistorySnapshot {
+        HistorySnapshot {
+            entries: Arc::clone(&self.entries),
+        }
+    }
+}
+
+/// A picker borrows rows from one fixed generation without holding the store
+/// lock during terminal I/O. Only a concurrent mutation needs a copy.
+#[derive(Debug, Default, Clone)]
+pub struct HistorySnapshot {
+    entries: Arc<Vec<HistoryEntry>>,
+}
+
+impl HistorySnapshot {
+    pub fn query(&self, query: &HistoryQuery, now: u64) -> Vec<HistoryMatch<&HistoryEntry>> {
         let limit = query.limit.max(1);
         let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-        let mut matches: Vec<HistoryMatch> = Vec::new();
+        let mut matches: Vec<HistoryMatch<&HistoryEntry>> =
+            Vec::with_capacity(self.entries.len().min(limit));
+        if query.dedupe {
+            seen.reserve(self.entries.len());
+        }
 
         for (idx, entry) in self.entries.iter().enumerate().rev() {
             if !entry_matches_filters(entry, query) {
@@ -835,9 +934,9 @@ impl HistoryStore {
                 continue;
             };
             if query.dedupe {
-                let count = seen.entry(entry.command.as_str()).or_insert(0);
-                *count += 1;
-                if *count > 1 {
+                let first = *seen.entry(entry.command.as_str()).or_insert(matches.len());
+                if first < matches.len() {
+                    matches[first].count += 1;
                     continue;
                 }
             }
@@ -852,7 +951,7 @@ impl HistoryStore {
                 0
             };
             matches.push(HistoryMatch {
-                entry: entry.clone(),
+                entry,
                 index: idx + 1,
                 score: search_score
                     + frecency_weight(now, entry.started_at)
@@ -862,16 +961,13 @@ impl HistoryStore {
             });
         }
 
-        if query.dedupe {
-            for row in &mut matches {
-                row.count = seen.get(row.entry.command.as_str()).copied().unwrap_or(1);
-            }
-        }
         matches.sort_by_key(|row| std::cmp::Reverse(row.score));
         matches.truncate(limit);
         matches
     }
+}
 
+impl HistoryStore {
     /// Aggregate command-history statistics for `history stats`.
     pub fn stats(&self) -> HistoryStats {
         let mut stats = HistoryStats {
@@ -883,7 +979,7 @@ impl HistoryStore {
         let mut family_counts: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
 
-        for entry in &self.entries {
+        for entry in self.entries.iter() {
             match entry.exit_code {
                 Some(0) => stats.succeeded += 1,
                 Some(_) => stats.failed += 1,
@@ -914,7 +1010,7 @@ impl HistoryStore {
             .sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         stats.by_family.truncate(10);
 
-        stats.slowest = self.entries.clone();
+        stats.slowest = self.entries.as_ref().clone();
         stats
             .slowest
             .sort_by_key(|entry| std::cmp::Reverse(entry.duration_ms));
@@ -925,7 +1021,7 @@ impl HistoryStore {
     /// Directories ranked by frecency, for directory jumping (`z`).
     pub fn frecent_dirs(&self, now: u64) -> Vec<(String, i64)> {
         let mut scores: std::collections::HashMap<&str, i64> = std::collections::HashMap::new();
-        for entry in &self.entries {
+        for entry in self.entries.iter() {
             if entry.cwd.is_empty() {
                 continue;
             }
@@ -1031,16 +1127,19 @@ fn search_score(entry: &HistoryEntry, text: &str, mode: SearchMode) -> Option<i6
         return Some(100);
     }
     let cmd = entry.command.as_str();
-    let needle = text.to_lowercase();
-    let hay = cmd.to_lowercase();
+    let needle = || text.to_lowercase();
+    let hay = || cmd.to_lowercase();
     match mode {
         SearchMode::Fuzzy => fuzzy_score(text, cmd),
-        SearchMode::Prefix => hay
-            .starts_with(&needle)
-            .then_some(10_000 - hay.len() as i64),
-        SearchMode::FullText => hay.find(&needle).map(|pos| 8_000 - pos as i64),
+        SearchMode::Prefix => {
+            let hay = hay();
+            hay.starts_with(&needle())
+                .then_some(10_000 - hay.len() as i64)
+        }
+        SearchMode::FullText => hay().find(&needle()).map(|pos| 8_000 - pos as i64),
         SearchMode::Exact => (cmd == text).then_some(20_000),
         SearchMode::Family => {
+            let needle = needle();
             if let Some(family) = entry.command_family.as_deref() {
                 return (family == needle || family.starts_with(&needle)).then_some(12_000);
             }
@@ -1109,35 +1208,44 @@ pub fn fuzzy_score(query: &str, text: &str) -> Option<i64> {
     if query.is_empty() {
         return Some(0);
     }
-    let q: Vec<char> = query.to_lowercase().chars().collect();
-    let t: Vec<char> = text.to_lowercase().chars().collect();
-    let mut qi = 0usize;
+    if query.is_ascii() && text.is_ascii() {
+        return subsequence_score(
+            query.bytes().map(|b| b.to_ascii_lowercase() as char),
+            text.bytes().map(|b| b.to_ascii_lowercase() as char),
+            text.len(),
+        );
+    }
+    let text = text.to_lowercase();
+    subsequence_score(
+        query.to_lowercase().chars(),
+        text.chars(),
+        text.chars().count(),
+    )
+}
+
+fn subsequence_score(
+    mut query: impl Iterator<Item = char>,
+    text: impl Iterator<Item = char>,
+    len: usize,
+) -> Option<i64> {
+    let mut next = query.next();
     let mut score = 0i64;
-    let mut prev_match: Option<usize> = None;
-    for (ti, &tc) in t.iter().enumerate() {
-        if qi >= q.len() {
-            break;
-        }
-        if tc == q[qi] {
-            score += 10;
-            if let Some(p) = prev_match {
-                if ti == p + 1 {
-                    score += 15; // contiguous run bonus
-                }
+    let mut adjacent = false;
+    let mut word_start = true;
+    for c in text {
+        if next == Some(c) {
+            score += 10 + if adjacent { 15 } else { 0 } + if word_start { 10 } else { 0 };
+            next = query.next();
+            if next.is_none() {
+                return Some(score - (len as i64 / 4));
             }
-            if ti == 0 || matches!(t.get(ti.wrapping_sub(1)), Some(' ' | '/' | '-' | '_' | '.')) {
-                score += 10; // word-start bonus
-            }
-            prev_match = Some(ti);
-            qi += 1;
+            adjacent = true;
+        } else {
+            adjacent = false;
         }
+        word_start = matches!(c, ' ' | '/' | '-' | '_' | '.');
     }
-    if qi == q.len() {
-        // Prefer shorter haystacks (tighter matches).
-        Some(score - (t.len() as i64 / 4))
-    } else {
-        None
-    }
+    None
 }
 
 /// Best-effort hostname for history entries.
@@ -1300,7 +1408,7 @@ mod tests {
         let thread_path = path.clone();
         let writer = std::thread::spawn(move || {
             let store = HistoryStore {
-                entries: Vec::new(),
+                entries: Arc::default(),
                 path: Some(thread_path),
                 max: 10,
                 retained_bytes: 0,
@@ -1553,6 +1661,14 @@ mod tests {
     }
 
     #[test]
+    fn fuzzy_score_preserves_word_start_length_and_case_weighting() {
+        assert_eq!(fuzzy_score("CB", "cargo-Build"), Some(38));
+        assert_eq!(fuzzy_score("BU", "cargo-Build"), Some(43));
+        assert_eq!(fuzzy_score("Ö", "ö"), Some(20));
+        assert_eq!(fuzzy_score("abc", "ac"), None);
+    }
+
+    #[test]
     fn fuzzy_search_ranks_and_dedupes() {
         let mut h = HistoryStore::in_memory();
         h.push(entry("docker build -t api .", "/p", 1));
@@ -1570,6 +1686,43 @@ mod tests {
         assert_eq!(count, 1);
         // Non-matching command excluded.
         assert!(!results.iter().any(|e| e.command == "ls -la"));
+    }
+
+    #[test]
+    fn parallel_history_preserves_order_and_rejects_bad_windows() {
+        let data = (0..4096)
+            .map(|i| format!("{{\"command\":\"echo {i}\"}}\n"))
+            .collect::<String>();
+        let rows = HistoryStore::decode_window(&data, 4096).unwrap();
+        assert_eq!(rows.entries.len(), 4096);
+        for (i, row) in rows.entries.iter().enumerate() {
+            assert_eq!(row.command, format!("echo {i}"));
+        }
+        assert_eq!(
+            rows.retained_bytes,
+            rows.entries.iter().map(history_entry_bytes).sum::<usize>()
+        );
+        assert!(HistoryStore::decode_window(&data, 1000).is_none());
+        assert!(HistoryStore::decode_window(&format!("{data}invalid\n"), 5000).is_none());
+        assert!(
+            HistoryStore::decode_window(&"x".repeat(MAX_HISTORY_LINE_BYTES + 1), 5000).is_none()
+        );
+    }
+
+    #[test]
+    fn ranked_snapshot_is_stable_across_new_entries() {
+        let mut h = HistoryStore::in_memory();
+        for cmd in ["a", "b", "a"] {
+            h.push(entry(cmd, "/here", 100));
+        }
+        let snapshot = h.snapshot();
+        h.push(entry("later", "/here", 101));
+        let rows = snapshot.query(&HistoryQuery::default(), 100);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].index, rows[0].count), (3, 2));
+        assert_eq!(rows[1].entry.command, "b");
+        assert!(std::ptr::eq(rows[0].entry, &snapshot.entries[2]));
+        assert_eq!(h.query(&HistoryQuery::default(), 101).len(), 3);
     }
 
     #[test]

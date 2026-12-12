@@ -131,32 +131,35 @@ fn parse_range(spec: &str) -> Result<(usize, usize), String> {
 /// `--grep` keeps matching lines, `--range` selects by original line number, and
 /// `--head`/`--tail` take from the (possibly grep-filtered) sequence.
 pub fn apply_slice(text: &str, opts: &SliceOpts) -> String {
-    let mut lines: Vec<(usize, &str)> = text.lines().enumerate().map(|(i, l)| (i + 1, l)).collect();
-
-    if let Some(pat) = &opts.grep {
-        lines.retain(|(_, l)| l.contains(pat.as_str()));
-    }
-    if let Some((a, b)) = opts.range {
-        lines.retain(|(n, _)| *n >= a && *n <= b);
-    } else if let Some(n) = opts.head {
-        lines.truncate(n);
-    } else if let Some(n) = opts.tail {
-        let drop = lines.len().saturating_sub(n);
-        lines.drain(0..drop);
-    }
-
-    let truncated = lines.len() > MAX_LINES;
-    lines.truncate(MAX_LINES);
-
+    // Head/range can stop early. A second pass for tail keeps auxiliary
+    // memory constant even for a huge requested tail or millions of lines.
+    let lines = || {
+        text.lines()
+            .enumerate()
+            .map(|(i, line)| (i + 1, line))
+            .filter(|(i, line)| {
+                opts.range.is_none_or(|(a, b)| (a..=b).contains(i))
+                    && opts
+                        .grep
+                        .as_ref()
+                        .is_none_or(|pattern| line.contains(pattern))
+            })
+    };
+    let (skip, take) = match (opts.range, opts.head, opts.tail) {
+        (None, Some(n), _) => (0, n),
+        (None, None, Some(n)) => (lines().count().saturating_sub(n), n),
+        _ => (0, usize::MAX),
+    };
+    let mut selected = lines().skip(skip).take(take);
     let mut out = String::new();
-    for (n, line) in &lines {
+    for (n, line) in selected.by_ref().take(MAX_LINES) {
         if opts.number {
             out.push_str(&format!("{n:>6}  "));
         }
         out.push_str(line);
         out.push('\n');
     }
-    if truncated {
+    if selected.next().is_some() {
         out.push_str(&format!("… (truncated to {MAX_LINES} lines)\n"));
     }
     out
@@ -1098,6 +1101,24 @@ mod tests {
         let mut state = ShellState::from_current_process();
         state.set_cwd(dir.clone());
         (dir, state)
+    }
+
+    #[test]
+    fn slices_large_inputs_without_a_line_vector() {
+        let input = "skip\nmatch\n".repeat(100_000);
+        let mut opts = SliceOpts {
+            grep: Some("match".into()),
+            number: true,
+            tail: Some(2),
+            ..Default::default()
+        };
+        assert_eq!(apply_slice(&input, &opts), "199998  match\n200000  match\n");
+        opts.tail = Some(usize::MAX);
+        let text = apply_slice(&input, &opts);
+        assert!(text.starts_with("     2  match\n"));
+        assert_eq!(text.lines().count(), MAX_LINES + 1);
+        opts.range = Some((17, 20));
+        assert_eq!(apply_slice(&input, &opts), "    18  match\n    20  match\n");
     }
 
     #[test]

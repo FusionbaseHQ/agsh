@@ -6709,22 +6709,12 @@ fn function_definition_depth(line: &str) -> Result<Option<usize>, ShellError> {
 }
 
 fn function_definition_open_index(tokens: &[agsh_core::lexer::Token]) -> Option<usize> {
-    for index in 0..tokens.len() {
-        if tokens[index].text != "{" || tokens[index].quote != QuoteKind::None {
-            continue;
-        }
-        if index == 1 && tokens[0].text.ends_with("()") && tokens[0].quote == QuoteKind::None {
-            return Some(index);
-        }
-        if index == 2
-            && tokens[0].text == "function"
-            && tokens[0].quote == QuoteKind::None
-            && tokens[1].quote == QuoteKind::None
-        {
-            return Some(index);
-        }
-    }
-    None
+    // Only the two supported header lengths can open a body.
+    (1..=2).find(|&index| {
+        tokens
+            .get(..=index)
+            .is_some_and(agsh_core::parser::starts_function_body)
+    })
 }
 
 fn if_block_depth_for_line(line: &str) -> Result<Option<usize>, ShellError> {
@@ -12000,6 +11990,7 @@ fn expand_invocation(
     // matching file in cwd (e.g. AGENTS.md for `A*`) cannot hijack the
     // pattern. Parameters, quotes, and word-splitting expand as usual.
     let pathname_glob = invocation.argv.first().map(String::as_str) != Some("agenv");
+    let mut glob_budget = GlobBudget::default();
     let mut argv = Vec::new();
     for (index, arg) in invocation.argv.iter().enumerate() {
         // Input process substitution `<(cmd)` -> a temp-file path.
@@ -12019,6 +12010,7 @@ fn expand_invocation(
                 &segments,
                 state,
                 pathname_glob,
+                &mut glob_budget,
             )?);
         }
     }
@@ -12044,13 +12036,19 @@ fn expand_word_segments_to_argv_fields(
     segments: &[WordSegment],
     state: &mut ShellState,
 ) -> Result<Vec<String>, ShellError> {
-    expand_word_segments_to_argv_fields_with_pathname_glob(segments, state, true)
+    expand_word_segments_to_argv_fields_with_pathname_glob(
+        segments,
+        state,
+        true,
+        &mut GlobBudget::default(),
+    )
 }
 
 fn expand_word_segments_to_argv_fields_with_pathname_glob(
     segments: &[WordSegment],
     state: &mut ShellState,
     pathname_glob: bool,
+    budget: &mut GlobBudget,
 ) -> Result<Vec<String>, ShellError> {
     let expanded_fields = expand_argument_fields(segments, state)?;
     let brace_expanded = if has_unquoted_brace(segments) {
@@ -12080,7 +12078,7 @@ fn expand_word_segments_to_argv_fields_with_pathname_glob(
                 dotglob: state.shopt("dotglob"),
                 nocaseglob: state.shopt("nocaseglob"),
             };
-            let matches = expand_glob(&field.text, &field.glob_mask, state.cwd(), opts);
+            let matches = expand_glob(&field.text, &field.glob_mask, state.cwd(), opts, budget)?;
             if matches.is_empty() {
                 // nullglob: a non-matching pattern expands to nothing (else the
                 // literal pattern is kept, as in bash default).
@@ -16419,7 +16417,48 @@ struct GlobOpts {
     nocaseglob: bool,
 }
 
-fn expand_glob(pattern: &str, glob_mask: &[bool], cwd: &Path, opts: GlobOpts) -> Vec<String> {
+const MAX_GLOB_DEPTH: usize = 64;
+
+/// Shared by all patterns in one invocation. A limit is an expansion error,
+/// never a partially expanded argv or a literal/nullglob fallback.
+#[derive(Default)]
+struct GlobBudget {
+    visits: usize,
+    matches: usize,
+    bytes: usize,
+}
+
+impl GlobBudget {
+    fn visit(&mut self, depth: usize) -> Result<(), ShellError> {
+        self.visits += 1;
+        if depth > MAX_GLOB_DEPTH || self.visits > 250_000 {
+            return Err(ShellError::execution("glob traversal limit exceeded"));
+        }
+        Ok(())
+    }
+
+    fn emit(&mut self, path: &Path, output: &mut Vec<String>) -> Result<(), ShellError> {
+        if path.as_os_str().is_empty() {
+            return Ok(());
+        }
+        let text = path.to_string_lossy();
+        self.matches += 1;
+        self.bytes += text.len() + 1;
+        if self.matches > 100_000 || self.bytes > 8 * 1024 * 1024 {
+            return Err(ShellError::execution("glob result limit exceeded"));
+        }
+        output.push(text.into_owned());
+        Ok(())
+    }
+}
+
+fn expand_glob(
+    pattern: &str,
+    glob_mask: &[bool],
+    cwd: &Path,
+    opts: GlobOpts,
+    budget: &mut GlobBudget,
+) -> Result<Vec<String>, ShellError> {
     let mut matches = Vec::new();
     let is_absolute = pattern.starts_with('/');
     let directory_only = pattern.ends_with('/');
@@ -16435,7 +16474,15 @@ fn expand_glob(pattern: &str, glob_mask: &[bool], cwd: &Path, opts: GlobOpts) ->
         PathBuf::new()
     };
 
-    expand_glob_parts(&real_base, &display_base, &parts, &mut matches, opts);
+    expand_glob_parts(
+        &real_base,
+        &display_base,
+        &parts,
+        &mut matches,
+        opts,
+        budget,
+        0,
+    )?;
     if directory_only {
         matches.retain(|matched| {
             let path = Path::new(matched);
@@ -16453,33 +16500,7 @@ fn expand_glob(pattern: &str, glob_mask: &[bool], cwd: &Path, opts: GlobOpts) ->
         }
     }
     matches.sort();
-    matches
-}
-
-/// Recursively emit every file and directory under `real_base` (for a trailing
-/// `**` globstar component). Hidden entries are skipped unless `dotglob`.
-fn glob_recurse_all(
-    real_base: &Path,
-    display_base: &Path,
-    matches: &mut Vec<String>,
-    dotglob: bool,
-) {
-    let Ok(entries) = std::fs::read_dir(real_base) else {
-        return;
-    };
-    let mut entries: Vec<_> = entries.flatten().collect();
-    entries.sort_by_key(std::fs::DirEntry::file_name);
-    for entry in entries {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') && !dotglob {
-            continue;
-        }
-        let display = display_base.join(&name);
-        matches.push(display.display().to_string());
-        if entry.path().is_dir() {
-            glob_recurse_all(&entry.path(), &display, matches, dotglob);
-        }
-    }
+    Ok(matches)
 }
 
 fn split_glob_parts(pattern: &str, glob_mask: &[bool]) -> Vec<GlobPart> {
@@ -16509,71 +16530,25 @@ fn expand_glob_parts(
     parts: &[GlobPart],
     matches: &mut Vec<String>,
     opts: GlobOpts,
-) {
+    budget: &mut GlobBudget,
+    depth: usize,
+) -> Result<(), ShellError> {
+    budget.visit(depth)?;
     let Some((part, rest)) = parts.split_first() else {
-        let display = display_base.display().to_string();
-        if !display.is_empty() {
-            matches.push(display);
-        }
-        return;
+        return budget.emit(display_base, matches);
     };
-
     if part.text.is_empty() {
-        expand_glob_parts(real_base, display_base, rest, matches, opts);
-        return;
+        return expand_glob_parts(
+            real_base,
+            display_base,
+            rest,
+            matches,
+            opts,
+            budget,
+            depth + 1,
+        );
     }
-
-    // Globstar `**`: matches zero or more path segments (shopt globstar).
-    if opts.globstar && part.text == "**" && part.has_active_glob() {
-        if rest.is_empty() {
-            // `**` at the end: every file and dir recursively, plus the base.
-            let display = display_base.display().to_string();
-            if !display.is_empty() {
-                matches.push(display);
-            }
-            glob_recurse_all(real_base, display_base, matches, opts.dotglob);
-        } else {
-            // Zero segments: match the rest here.
-            expand_glob_parts(real_base, display_base, rest, matches, opts);
-            // One or more segments: descend into each subdirectory, keeping `**`.
-            if let Ok(entries) = std::fs::read_dir(real_base) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if (name.starts_with('.') && !opts.dotglob) || !entry.path().is_dir() {
-                        continue;
-                    }
-                    expand_glob_parts(
-                        &entry.path(),
-                        &display_base.join(&name),
-                        parts,
-                        matches,
-                        opts,
-                    );
-                }
-            }
-        }
-        return;
-    }
-
-    if part.has_active_glob() {
-        let Ok(entries) = std::fs::read_dir(real_base) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if glob_component_matches(part, &name, opts) {
-                expand_glob_parts(
-                    &entry.path(),
-                    &display_base.join(&name),
-                    rest,
-                    matches,
-                    opts,
-                );
-            }
-        }
-    } else {
-        // A literal path component in a glob pattern must actually exist for the
-        // overall pattern to match; otherwise the whole pattern stays literal.
+    if !part.has_active_glob() {
         let candidate = real_base.join(&part.text);
         if candidate.symlink_metadata().is_ok() {
             expand_glob_parts(
@@ -16582,9 +16557,66 @@ fn expand_glob_parts(
                 rest,
                 matches,
                 opts,
-            );
+                budget,
+                depth + 1,
+            )?;
+        }
+        return Ok(());
+    }
+
+    let recursive = opts.globstar && part.text == "**";
+    if recursive {
+        // Zero components also emits the current directory for a terminal **.
+        expand_glob_parts(
+            real_base,
+            display_base,
+            rest,
+            matches,
+            opts,
+            budget,
+            depth + 1,
+        )?;
+    }
+    let Ok(entries) = std::fs::read_dir(real_base) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        budget.visit(depth)?;
+        let name = entry.file_name();
+        let text = name.to_string_lossy();
+        if recursive {
+            if text.starts_with('.') && !opts.dotglob {
+                continue;
+            }
+            // DirEntry::file_type does not follow symlink loops. A symlink
+            // itself is still a valid result for a trailing **.
+            let display = display_base.join(&name);
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                expand_glob_parts(
+                    &entry.path(),
+                    &display,
+                    parts,
+                    matches,
+                    opts,
+                    budget,
+                    depth + 1,
+                )?;
+            } else if rest.is_empty() {
+                budget.emit(&display, matches)?;
+            }
+        } else if glob_component_matches(part, &text, opts) {
+            expand_glob_parts(
+                &entry.path(),
+                &display_base.join(&name),
+                rest,
+                matches,
+                opts,
+                budget,
+                depth + 1,
+            )?;
         }
     }
+    Ok(())
 }
 
 /// Whether `pattern` contains an extended-glob group opener (`?(`/`*(`/etc.).
@@ -21169,6 +21201,16 @@ mod tests {
     }
 
     #[test]
+    fn sourced_function_headers_match_the_parser() {
+        for header in ["f () {", "f() {", "function f {"] {
+            let lines = source_logical_lines(&format!("{header}\n echo ok\n}}\nf\n")).unwrap();
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            parse_line(&lines[0]).unwrap();
+        }
+        assert_eq!(function_definition_depth("echo '()' {").unwrap(), None);
+    }
+
+    #[test]
     fn source_supports_multiline_function_definitions() {
         let temp = unique_temp_dir("source-multiline-function");
         std::fs::write(
@@ -23938,6 +23980,38 @@ mod tests {
             )
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&outcome.stdout), "10\n");
+    }
+
+    #[test]
+    fn recursive_globs_skip_symlink_cycles_and_fail_before_dispatch() {
+        let temp = unique_temp_dir("glob-limits");
+        let mut state = ShellState::from_current_process();
+        state.set_cwd(temp.clone());
+        std::fs::create_dir(temp.join("sub")).unwrap();
+        std::fs::write(temp.join("sub/x.txt"), "").unwrap();
+        std::os::unix::fs::symlink(&temp, temp.join("sub/loop")).unwrap();
+        let mut exec = Executor::new();
+        let result = exec
+            .run_graph(
+                &parse_line("shopt -s globstar; echo **/*.txt").unwrap(),
+                &mut state,
+                &ExecutionOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(result.stdout, b"sub/x.txt\n");
+        let mut deep = temp.clone();
+        for _ in 0..=MAX_GLOB_DEPTH {
+            deep.push("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let result = exec.run_graph(
+            &parse_line("echo ** >partial").unwrap(),
+            &mut state,
+            &ExecutionOptions::default(),
+        );
+        assert!(result.is_err() || result.unwrap().exit_code != 0);
+        assert!(!temp.join("partial").exists());
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]

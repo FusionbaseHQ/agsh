@@ -82,10 +82,16 @@ fn read_regular_file_bounded(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Resolve the git context for `cwd`, or `None` if not inside a work tree.
-pub fn git_context(cwd: &Path) -> Option<GitContext> {
+/// Root and branch only, with bounded control-file reads and no subprocess.
+pub fn git_identity(cwd: &Path) -> Option<(PathBuf, Option<String>)> {
     let root = find_git_root(cwd)?;
     let branch = read_branch(&root);
+    Some((root, branch))
+}
+
+/// Resolve the git context for `cwd`, or `None` if not inside a work tree.
+pub fn git_context(cwd: &Path) -> Option<GitContext> {
+    let (root, branch) = git_identity(cwd)?;
     let (dirty, ahead, behind) = probe_status(&root);
     Some(GitContext {
         root,
@@ -417,6 +423,18 @@ mod tests {
         // Clean tree, no upstream divergence.
         let clean = b"# branch.head main\n# branch.ab +0 -0\n";
         assert_eq!(parse_status_v2(clean), (Some(false), 0, 0));
+    }
+
+    #[test]
+    fn history_identity_tracks_worktree_head_without_status() {
+        let root = std::env::temp_dir().join(format!("agsh-identity-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("meta")).unwrap();
+        std::fs::write(root.join(".git"), "gitdir: meta\n").unwrap();
+        std::fs::write(root.join("meta/HEAD"), "ref: refs/heads/topic\n").unwrap();
+        assert_eq!(git_identity(&root).unwrap().1.as_deref(), Some("topic"));
+        std::fs::write(root.join("meta/HEAD"), "deadbeef\n").unwrap();
+        assert_eq!(git_identity(&root).unwrap().1.as_deref(), Some("@deadbee"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

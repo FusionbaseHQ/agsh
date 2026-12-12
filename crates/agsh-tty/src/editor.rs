@@ -17,11 +17,13 @@ use agsh_exec::{
 use agsh_style::{highlight_shell_without_resolution, Role};
 
 use crate::buffer::LineBuffer;
-use crate::complete::{complete, filter_rank, highlight_positions, Candidate, CandidateKind};
+use crate::complete::{
+    dispatch, filter_rank, highlight_positions, plan, Candidate, CandidateKind, Completion, Plan,
+};
 use crate::highlight::highlight;
 use crate::key::{decode, Decoded, Key, PASTE_END, PASTE_START};
 use crate::raw::{term_size, RawGuard};
-use crate::render::{render_block, visible_width};
+use crate::render::{advance_cells, clip_cells, plain_text, render_block, visible_width};
 
 /// Maximum visible rows in the completion dropdown.
 const MENU_ROWS: usize = 8;
@@ -95,6 +97,8 @@ struct Editor<'a> {
     stash: String,
     reader: KeyReader,
     completion: Option<CompletionMenu>,
+    pending: Option<std::sync::mpsc::Receiver<Completion>>,
+    descending: bool,
 }
 
 impl<'a> Editor<'a> {
@@ -123,13 +127,43 @@ impl<'a> Editor<'a> {
             stash: String::new(),
             reader: KeyReader::new(),
             completion: None,
+            pending: None,
+            descending: false,
         }
+    }
+
+    fn next_editor_key(&mut self) -> io::Result<Key> {
+        while let Some(request) = self.pending.as_ref() {
+            // Prioritize queued input. Dropping this receiver on any keystroke
+            // invalidates the response even if a later line looks identical.
+            if !self.reader.buf.is_empty() || wait_readable_ms(0) {
+                break;
+            }
+            match request.try_recv() {
+                Ok(result) => {
+                    self.pending = None;
+                    self.install_completion(result);
+                    self.render()?;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    if wait_readable_ms(4) {
+                        break;
+                    }
+                }
+            }
+        }
+        self.pending = None;
+        self.reader.next_key()
     }
 
     fn run(&mut self) -> io::Result<Option<String>> {
         self.render()?;
+        if self.state.cached_command_names().is_none() {
+            let _ = dispatch(self.state.command_scan());
+        }
         loop {
-            let key = self.reader.next_key()?;
+            let key = self.next_editor_key()?;
             // While the completion dropdown is open, it gets first crack at keys.
             if self.completion.is_some() && self.handle_completion_key(&key)? {
                 continue;
@@ -159,9 +193,8 @@ impl<'a> Editor<'a> {
                     self.render()?;
                 }
                 Key::Paste(text) => {
-                    // Insert pasted text literally (newlines become spaces are
-                    // avoided: keep them; multiline accumulation handles them).
-                    self.buffer.insert_str(&text.replace('\r', ""));
+                    self.buffer
+                        .insert_str(&text.replace("\r\n", "\n").replace('\r', "\n"));
                     self.render()?;
                 }
                 Key::Backspace => {
@@ -275,14 +308,20 @@ impl<'a> Editor<'a> {
 
     /// Build and emit the refresh sequence for the current state.
     fn render(&mut self) -> io::Result<()> {
+        self.update_size();
         let buffer_text = self.buffer.text();
         // Inline autosuggestion: only at end of a non-empty line, and not while
         // the completion dropdown is showing. The ghost is the remainder of a
         // matching history command, truncated to a single line — multiline
         // history entries (e.g. heredocs) must not inject newlines into the
         // single-line render.
-        let prompt_w = visible_width(&self.prompt);
-        let buf_w = buffer_text.chars().count();
+        let prompt_w = advance_cells(&plain_text(&self.prompt), 0, self.cols);
+        // Keep the command intact but do not replay arbitrary pasted controls.
+        let display: String = buffer_text
+            .chars()
+            .map(|c| if c.is_control() && c != '\n' { ' ' } else { c })
+            .collect();
+        let used = advance_cells(&display, prompt_w, self.cols);
         let ghost_full =
             if self.completion.is_none() && self.buffer.at_end() && !buffer_text.is_empty() {
                 self.state
@@ -296,7 +335,7 @@ impl<'a> Editor<'a> {
         // flood the screen. Acceptance (→) still inserts the FULL suggestion —
         // but only while a hint is actually visible.
         let (ghost_display, ghost_accept) = match ghost_full {
-            Some(full) => match clip_ghost(&full, prompt_w + buf_w, self.cols) {
+            Some(full) => match clip_ghost(&full, used, self.cols) {
                 Some(display) => (Some(display), Some(full)),
                 None => (None, None),
             },
@@ -304,7 +343,8 @@ impl<'a> Editor<'a> {
         };
 
         let theme = self.state.theme();
-        let highlighted = highlight(&buffer_text, &theme, &|cmd| self.state.is_command_name(cmd));
+        let highlighted = highlight(&display, &theme, &|cmd| self.state.is_command_name(cmd))
+            .replace('\n', "\r\n");
         let mut content = String::with_capacity(self.prompt.len() + highlighted.len() + 16);
         content.push_str(&self.prompt);
         content.push_str(&highlighted);
@@ -312,12 +352,13 @@ impl<'a> Editor<'a> {
             content.push_str(&theme.paint(Role::Muted, g));
         }
 
-        let ghost_w = ghost_display
-            .as_ref()
-            .map(|g| g.chars().count())
-            .unwrap_or(0);
-        let total_visible = prompt_w + buf_w + ghost_w;
-        let cursor_visible = prompt_w + self.buffer.cursor();
+        let total_visible = used + ghost_display.as_deref().map_or(0, visible_width);
+        let cursor_visible = if self.buffer.at_end() {
+            used
+        } else {
+            let prefix: String = display.chars().take(self.buffer.cursor()).collect();
+            advance_cells(&prefix, prompt_w, self.cols)
+        };
 
         let menu = if self.completion.is_some() {
             self.menu_lines()
@@ -403,15 +444,49 @@ impl<'a> Editor<'a> {
         let mut selected = 0usize;
         let mut scope = 0usize;
         let mut mode = SearchMode::Fuzzy;
-
+        let snapshot = self.state.history_snapshot();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut rows = Vec::new();
+        let mut dirty = true;
+        let mut label = "global";
         loop {
-            let rows = self.history_picker_rows(&query, scope, mode);
+            self.update_size();
+            if dirty {
+                let (scope_filter, scope_label) = history_scope(self.state, scope);
+                label = scope_label;
+                rows = snapshot.query(
+                    &HistoryQuery {
+                        text: query.clone(),
+                        mode,
+                        scope: scope_filter,
+                        limit: usize::MAX,
+                        dedupe: true,
+                        ..HistoryQuery::default()
+                    },
+                    now,
+                );
+                dirty = false;
+            }
             if selected >= rows.len() {
                 selected = rows.len().saturating_sub(1);
             }
-            self.render_history_picker(&query, scope, mode, selected, &rows)?;
+            self.render_history_picker(&query, label, mode, selected, &rows)?;
 
-            match self.reader.next_key()? {
+            let key = self.reader.next_key()?;
+            if matches!(
+                key,
+                Key::ReverseSearch
+                    | Key::SearchMode
+                    | Key::Backspace
+                    | Key::KillToStart
+                    | Key::Char(_)
+            ) {
+                dirty = true;
+            }
+            match key {
                 Key::Enter => {
                     if let Some(row) = rows.get(selected) {
                         return Ok(HistoryPick::Run(row.entry.command.clone()));
@@ -463,35 +538,16 @@ impl<'a> Editor<'a> {
         }
     }
 
-    fn history_picker_rows(
-        &self,
-        query: &str,
-        scope_index: usize,
-        mode: SearchMode,
-    ) -> Vec<HistoryMatch> {
-        let (scope, _) = history_scope(self.state, scope_index);
-        let q = HistoryQuery {
-            text: query.to_string(),
-            mode,
-            scope,
-            limit: self.state.history_len().max(1),
-            dedupe: true,
-            ..HistoryQuery::default()
-        };
-        self.state.history_query(&q)
-    }
-
     fn render_history_picker(
         &mut self,
         query: &str,
-        scope_index: usize,
+        scope_label: &str,
         mode: SearchMode,
         selected: usize,
-        rows: &[HistoryMatch],
+        rows: &[HistoryMatch<&agsh_exec::HistoryEntry>],
     ) -> io::Result<()> {
         let theme = self.state.theme();
         let total_history_rows = self.state.history_len();
-        let (_, scope_label) = history_scope(self.state, scope_index);
         let mode_label = history_mode_label(mode);
         let prefix = format!("history [{scope_label}/{mode_label}] ");
         let content = format!(
@@ -576,6 +632,12 @@ impl<'a> Editor<'a> {
         write_all(seq.as_bytes())
     }
 
+    fn update_size(&mut self) {
+        let (rows, cols) = term_size();
+        self.rows = rows as usize;
+        self.cols = cols as usize;
+    }
+
     fn history_visible_rows(&self) -> usize {
         MENU_ROWS.min(self.rows.saturating_sub(3).max(1)).max(1)
     }
@@ -584,9 +646,39 @@ impl<'a> Editor<'a> {
     /// candidate it completes inline; with several it inserts the longest common
     /// prefix and shows the menu.
     fn open_completion(&mut self) {
+        self.request_completion(false);
+    }
+
+    fn request_completion(&mut self, descending: bool) {
+        self.descending = descending;
         let line = self.buffer.text();
-        let comp = complete(&line, self.buffer.cursor(), self.state);
+        match plan(&line, self.buffer.cursor(), self.state) {
+            Plan::Ready(result) => self.install_completion(result),
+            Plan::Scan(task) => self.pending = dispatch(task),
+            Plan::Commands(partial, task) => {
+                // In-memory candidates are usable while PATH is slow. Wait
+                // for the full list before inserting a unique match or prefix.
+                self.completion = Some(CompletionMenu {
+                    start: partial.start,
+                    candidates: partial.candidates,
+                    selected: 0,
+                });
+                self.pending = dispatch(task);
+            }
+        }
+    }
+
+    fn install_completion(&mut self, comp: Completion) {
+        self.completion = None;
         if comp.candidates.is_empty() {
+            return;
+        }
+        if self.descending {
+            self.completion = Some(CompletionMenu {
+                start: comp.start,
+                candidates: comp.candidates,
+                selected: 0,
+            });
             return;
         }
         let word = self.buffer.text_range(comp.start, self.buffer.cursor());
@@ -733,21 +825,9 @@ impl<'a> Editor<'a> {
             (menu.start, menu.candidates[idx].clone())
         };
         self.apply_candidate(start, &cand);
+        self.completion = None;
         if cand.kind == CandidateKind::Dir {
-            // Descend: reopen completion for the new path.
-            let line = self.buffer.text();
-            let next = complete(&line, self.buffer.cursor(), self.state);
-            self.completion = if next.candidates.is_empty() {
-                None
-            } else {
-                Some(CompletionMenu {
-                    start: next.start,
-                    candidates: next.candidates,
-                    selected: 0,
-                })
-            };
-        } else {
-            self.completion = None;
+            self.request_completion(true);
         }
     }
 
@@ -778,7 +858,7 @@ impl<'a> Editor<'a> {
         let end = (start + rows).min(total);
         let max_val = visible[start..end]
             .iter()
-            .map(|i| menu.candidates[*i].value.chars().count())
+            .map(|i| visible_width(&menu.candidates[*i].value))
             .max()
             .unwrap_or(0)
             .min(self.cols.saturating_sub(20).max(1));
@@ -809,11 +889,11 @@ impl<'a> Editor<'a> {
             let desc = match &cand.description {
                 Some(d) if !d.is_empty() => {
                     let budget = self.cols.saturating_sub(max_val + 22);
-                    let shown: String = d.chars().take(budget).collect();
+                    let shown = clip_cells(d, budget);
                     if shown.is_empty() {
                         String::new()
                     } else {
-                        format!("  {}", theme.paint(Role::Muted, &shown))
+                        format!("  {}", theme.paint(Role::Muted, shown))
                     }
                 }
                 _ => String::new(),
@@ -869,7 +949,7 @@ fn history_scope(state: &ShellState, index: usize) -> (HistoryScope, &'static st
             "directory",
         ),
         "workspace" => state
-            .git_context()
+            .prompt_git_context()
             .map(|g| {
                 (
                     HistoryScope::Project(g.root.display().to_string()),
@@ -943,10 +1023,10 @@ fn short_path(path: &str) -> String {
 
 fn truncate_one_line(value: &str, max: usize) -> String {
     let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
-    if value.chars().count() <= max {
+    if visible_width(&value) <= max {
         value
     } else {
-        let head: String = value.chars().take(max.saturating_sub(1)).collect();
+        let head = clip_cells(&value, max.saturating_sub(1));
         format!("{head}\u{2026}")
     }
 }
@@ -966,10 +1046,9 @@ fn paint_value(
     // Defensive: never let a control char (newline/tab/…) reach the menu row —
     // it would break the dropdown layout. Mapping char-for-char preserves the
     // highlight indices computed above.
-    let chars: Vec<char> = value
+    let chars: Vec<char> = clip_cells(value, width)
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
-        .take(width)
         .collect();
     let mut out = String::new();
     let mut i = 0;
@@ -985,7 +1064,7 @@ fn paint_value(
         i = j;
     }
     // Pad to the column width based on visible characters.
-    let pad = width.saturating_sub(chars.len());
+    let pad = width.saturating_sub(visible_width(&out));
     out.push_str(&" ".repeat(pad));
     out
 }
@@ -1007,13 +1086,18 @@ fn common_prefix_len(a: &str, b: &str) -> usize {
 }
 
 /// Reads keys from stdin, handling partial escape sequences and bracketed paste.
+const MAX_PASTE: usize = 1024 * 1024;
+
+#[derive(Default)]
 struct KeyReader {
     buf: Vec<u8>,
+    paste: Option<Vec<u8>>,
+    overflow: bool,
 }
 
 impl KeyReader {
     fn new() -> Self {
-        Self { buf: Vec::new() }
+        Self::default()
     }
 
     fn next_key(&mut self) -> io::Result<Key> {
@@ -1040,21 +1124,40 @@ impl KeyReader {
         if self.buf.is_empty() {
             return None;
         }
-        // Bracketed paste: gather everything up to the end marker.
-        if self.buf.starts_with(PASTE_START) {
-            if let Some(end) = find_sub(&self.buf, PASTE_END) {
-                let content =
-                    String::from_utf8_lossy(&self.buf[PASTE_START.len()..end]).into_owned();
-                self.buf.drain(0..end + PASTE_END.len());
-                return Some(Key::Paste(content));
+        if self.paste.is_none() && self.buf.starts_with(PASTE_START) {
+            self.buf.drain(..PASTE_START.len());
+            self.paste = Some(Vec::new());
+            self.overflow = false;
+        }
+        if let Some(content) = &mut self.paste {
+            // Search each chunk once, retaining only a possible split marker.
+            let end = find_sub(&self.buf, PASTE_END);
+            let take = end.unwrap_or_else(|| self.buf.len().saturating_sub(PASTE_END.len() - 1));
+            if content.len() + take > MAX_PASTE {
+                self.overflow = true;
             }
-            return None; // wait for the end marker
+            if !self.overflow {
+                content.extend_from_slice(&self.buf[..take]);
+            }
+            self.buf.drain(..take);
+            end?;
+            self.buf.drain(..PASTE_END.len());
+            let data = self.paste.take().unwrap();
+            return Some(if self.overflow {
+                Key::Interrupt
+            } else {
+                Key::Paste(String::from_utf8_lossy(&data).into_owned())
+            });
         }
         // Don't misdecode a partial paste-start prefix.
         if is_strict_prefix(&self.buf, PASTE_START) {
             return None;
         }
         match decode(&self.buf) {
+            Decoded::Incomplete if self.buf.len() > 4096 => {
+                self.buf.clear();
+                Some(Key::Interrupt)
+            }
             Decoded::Incomplete => None,
             Decoded::Key(key, used) => {
                 self.buf.drain(0..used);
@@ -1101,14 +1204,14 @@ fn clip_ghost(ghost: &str, used: usize, cols: usize) -> Option<String> {
     // Columns left on the cursor's line, keeping the last cell free so the
     // ghost can't push the cursor onto the next row.
     let avail = (cols - used % cols).saturating_sub(1);
-    let width = ghost.chars().count();
+    let width = visible_width(ghost);
     if width <= avail {
         return Some(ghost.to_string());
     }
     if avail < 2 {
         return None;
     }
-    let mut clipped: String = ghost.chars().take(avail - 1).collect();
+    let mut clipped = clip_cells(ghost, avail - 1).to_owned();
     clipped.push('…');
     Some(clipped)
 }
@@ -1133,6 +1236,22 @@ fn wait_readable_ms(ms: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_scan_is_invalidated_by_input() {
+        let state = ShellState::from_current_process();
+        let mut editor = Editor::new(String::new(), &state);
+        let (send, receive) = std::sync::mpsc::channel();
+        editor.pending = Some(receive);
+        editor.reader.buf.push(b'x');
+        assert_eq!(editor.next_editor_key().unwrap(), Key::Char('x'));
+        assert!(send
+            .send(Completion {
+                start: 0,
+                candidates: Vec::new()
+            })
+            .is_err());
+    }
 
     #[test]
     fn lcp_of_candidates() {
@@ -1205,6 +1324,24 @@ mod tests {
         assert_eq!(completion_direct_index(&Key::AltDigit(1), 4, 8), Some(4));
         assert_eq!(completion_direct_index(&Key::AltDigit(9), 4, 8), None);
         assert_eq!(completion_direct_index(&Key::Char('1'), 0, 8), None);
+    }
+
+    #[test]
+    fn paste_is_bounded_and_discards_remainder_through_split_terminator() {
+        let mut r = KeyReader::new();
+        r.buf.extend_from_slice(PASTE_START);
+        for _ in 0..(MAX_PASTE / 1024 + 2) {
+            r.buf.extend_from_slice(&[b'x'; 1024]);
+            assert_eq!(r.try_extract(), None);
+            assert!(r.buf.len() < PASTE_END.len());
+        }
+        r.buf.extend_from_slice(b"echo not-input\r\x1b[20");
+        assert_eq!(r.try_extract(), None);
+        r.buf.extend_from_slice(b"1~a");
+        assert_eq!(r.try_extract(), Some(Key::Interrupt));
+        assert_eq!(r.try_extract(), Some(Key::Char('a')));
+        r.buf.extend_from_slice(b"\x1b[200~a\nb\x1b[201~");
+        assert_eq!(r.try_extract(), Some(Key::Paste("a\nb".into())));
     }
 
     #[test]

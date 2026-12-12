@@ -25,7 +25,7 @@ confinement and the authenticated agent server are not implemented. See
 | 4: token-economy output | Implemented for foreground capture with bounded retention | Seven output modes, exact raw stream separation, capped disk traces, semantic compactors, TOML rules, and budgets | Add ordered durable async capture; enforce the currently declarative duration-based retention setting |
 | 5: agent protocol | Schema/codec only | Bounded JSONL codec and session path model | Authenticated server, operation dispatch, cancellation, ownership, Unix socket, approval store, and MCP adapter |
 | 6: security and sandboxing | Partial, macOS only | Deterministic risk/policy logic and fail-closed macOS Seatbelt presets | Linux Landlock/namespaces/seccomp/cgroups/network backend; approval persistence; minimal agent environment; adversarial isolation suite |
-| 7: terminal UX/performance | Partial | Native editor, history/completion, rendering, project index, session journal, and broker | Formal startup/latency budgets, benchmark regression gates, and wider terminal compatibility testing |
+| 7: terminal UX/performance | Partial | Native editor, history/completion, rendering, project index, session journal, and broker | Calibrate [timing targets](ROADMAP.md#proposed-performance-targets) on dedicated runners and expand terminal compatibility testing |
 
 ## Known incompatibilities and unsupported scope
 
@@ -34,6 +34,11 @@ confinement and the authenticated agent server are not implemented. See
 - Native mode implements a large POSIX/Bash-inspired surface, not every Bash,
   zsh, fish, or POSIX edge case. Run important scripts with their declared
   interpreter until they pass the differential/golden suites under `agsh`.
+- [Milestones 1 and 2](SHELL_PERFORMANCE.md) cover Python environment
+  activation, `cd --`, logical and physical navigation, `type -a` and raw
+  automation under a PTY. Shell-specific options and diagnostics can still
+  differ. In particular, closing stdout before a builtin `echo` omits Bash's
+  write-error diagnostic. The differential suite tracks this difference.
 - Indexed arrays currently use dense storage, so unsetting an element shifts
   later numeric indices instead of preserving Bash-style sparse indices.
 - `declare` supports common attributes, but `+x`/`+r`, advanced function flags
@@ -168,16 +173,26 @@ confinement and the authenticated agent server are not implemented. See
 
 ## Production priorities
 
-1. Keep raw pipes, redirects, files, and child streams byte-exact under load and
-   add a regression for every discovered corruption/deadlock case.
-2. Close documented parser/executor differences and expand descriptor, signal,
-   TTY, non-UTF-8, and resource-exhaustion tests.
-3. Implement and adversarially test Linux kernel confinement before advertising
-   strict security on Ubuntu.
-4. Build the authenticated agent operation server only after capability
-   derivation, minimal environments, trace authorization, approvals, and bounded
-   streaming are enforceable end to end.
-5. Add reproducible performance budgets and supported-OS compatibility runs.
+The [modular roadmap](ROADMAP.md) breaks these priorities into proposed
+changes, dependencies and acceptance tests. The [implementation review](IMPLEMENTATION_REVIEW.md)
+records the measurements and concrete cases behind that ordering.
+
+1. Protect existing workflows. Extend coverage of sourcing, navigation,
+   command lookup and raw defaults. Keep pipes, redirects, files and child
+   streams byte-exact under load. Add a regression for every discovered
+   corruption or deadlock.
+2. Measure startup, history and completion on macOS and Ubuntu. Remove
+   blocking work from the path between a keystroke and a usable prompt.
+3. Complete terminal job control. Expand descriptor, signal, TTY, non-UTF-8
+   and resource-exhaustion tests.
+4. Make it easy to reconnect to a kept process or restore recorded shell
+   state. Show what was saved and let users control local retention.
+
+Optional agent features have independent release criteria. Implement and
+adversarially test Linux kernel confinement before advertising strict security
+on Ubuntu. Enable an authenticated agent operation server only after capability
+derivation, minimal environments, trace authorization, approvals and bounded
+streaming are enforceable end to end.
 
 ## Required gates
 

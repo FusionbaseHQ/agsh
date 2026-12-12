@@ -2,16 +2,16 @@
 
 # `agsh` — Aegis Shell
 
-**A resilient shell for persistent sessions and structured agent workflows.**
+**A Rust shell for developers who want to pick up where they left off.**
 
 [![CI](https://github.com/FusionbaseHQ/agsh/actions/workflows/ci.yml/badge.svg)](https://github.com/FusionbaseHQ/agsh/actions/workflows/ci.yml)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-8b949e.svg)](#install-in-60-seconds)
 [![Rust](https://img.shields.io/badge/built%20with-Rust%2C%20unsafe%20isolated-f74c00.svg)](#-safe-by-construction)
 
-A modern POSIX-style shell, written from scratch in Rust, for humans **and** AI
-coding agents. It is designed for ordinary command compatibility, kept sessions
-that outlive terminal disconnects, and lower-token agent observations.
+Run familiar commands, search history by project and keep a session alive
+across terminal disconnects. Output is raw by default. Structured summaries
+and integrations for coding agents are optional.
 
 </div>
 
@@ -25,11 +25,16 @@ that outlive terminal disconnects, and lower-token agent observations.
 > See the [implementation status](docs/IMPLEMENTATION_PLAN.md) and
 > [security model](docs/SECURITY_MODEL.md) before depending on it in production.
 
+Try `agsh --norc --output raw` in one tab after [installing](#install-in-60-seconds).
+Use `exit` to return to your original shell. This skips the startup script
+and leaves your login shell unchanged. Interactive history and the
+[session journal](docs/SESSIONS.md) still record local state.
+
 ```console
 ~/api ❯ agsh --keep
 agsh: kept session [k1] — closing this terminal only detaches it
 
-~/api ❯ claude        # agent three hours into a refactor…
+~/api ❯ npm run dev
 
   # …lid closes. SSH drops. Terminal app quits. The client detaches.
 
@@ -41,9 +46,17 @@ agsh: kept session [k1] — closing this terminal only detaches it
 
 ## Why agsh?
 
-A conventional unbrokered shell often ties together three lifetimes: the
-**terminal**, the **shell state**, and its **processes**. `agsh` can separate
-them with an explicit keep broker, and adds a structured observation layer.
+### ⚡ Find and edit the command you need
+
+Press Ctrl-R to search history. Press it again to cycle through scopes
+including the current workspace and failed commands. Tab puts a result on
+the command line for editing. Enter runs it.
+
+`ls`, `git` and `python` use the real tools on your PATH. Pipes and redirects
+receive exact bytes. The test suites compare pipelines, functions, here-docs,
+redirections and expansions with Bash and `sh`. See the
+[known differences](docs/IMPLEMENTATION_PLAN.md#known-incompatibilities-and-unsupported-scope)
+before switching a script's interpreter.
 
 ### 🔌 Your work survives the terminal
 
@@ -78,10 +91,13 @@ agent died with the session, agsh points at its true resume path. And after
 standby, agsh says *"system was asleep ~2h — 1 background job still running"*
 instead of pretending time didn't pass.
 
-### 🤖 Built for AI agents
+### 🤖 Optional summaries for developers and agents
 
-Agents don't need 3,000 lines of `cargo test` noise in their context window —
-they need what failed, and a pointer to the rest:
+Run `cargo test` for the usual output. When you want a shorter view, request
+one for a single command or invocation. Summaries can omit diagnostics.
+Capture modes save unredacted raw traces locally by default when storage
+is available. See [storage settings](docs/TOKEN_ECONOMY.md) before using
+them with sensitive data.
 
 ```sh
 semantic git diff                        # per-command
@@ -152,17 +168,6 @@ planned and unsupported platforms fail closed unless `--best-effort` is explicit
 Credential-path and environment filtering is finite defense in depth, not
 complete secret isolation. Sticky command allowlists and `--best-effort` remain
 guardrails rather than sandbox boundaries. No LLM makes these decisions.
-
-### ⚡ …and it's still just a shell
-
-Pipelines, lists, functions, here-docs, redirections, and a broad
-POSIX/Bash-inspired expansion set are differential-tested against `bash` and
-`sh` on every commit, with any intentional
-deviation named in the test harness rather than hidden in a pass-rate claim.
-`agsh` **never** silently rewrites `ls`, `git`, or `python` into custom
-alternatives, and pipes/redirects always receive exact bytes. Plus a fast
-themed editor: syntax highlighting as you type, completion dropdown, inline
-autosuggestions, reverse search.
 
 ## What that looks like day to day
 
@@ -262,8 +267,10 @@ default = "compact"   # interactive sessions only
 | `silent`       | suppress display; keep status and a trace when persistence succeeds |
 | `rich`         | human rich rendering (see `agview`)                     |
 
-Session defaults apply to **interactive** sessions only — `agsh -c`, scripts,
-and pipes stay `raw`, so automation is never silently transformed. Secrets are
+The interactive default applies only at a prompt with terminal output.
+Command strings, scripts and piped input stay raw even when a client
+allocates a PTY. Explicit flags, environment choices and wrappers still
+apply. Use `--output raw` to override the session setting. Secrets are
 redacted from observations by default (`[security]` in `token.toml`).
 
 </details>
@@ -383,6 +390,9 @@ decision.
 
 - [Architecture](docs/ARCHITECTURE.md) — crates, execution pipeline, design contract
 - [Implementation status](docs/IMPLEMENTATION_PLAN.md) — delivered phases, compatibility gaps, production priorities
+- [Roadmap](docs/ROADMAP.md) — proposed work for developers and agents, with dependencies and acceptance tests
+- [Implementation review](docs/IMPLEMENTATION_REVIEW.md) — original measurements and reproducible behavior
+- [Compatibility and performance](docs/SHELL_PERFORMANCE.md) — current results, limits and how to repeat the tests
 - [Token economy](docs/TOKEN_ECONOMY.md) — output planes, budgets, retention, active vs reserved config
 - [Testing strategy](docs/TESTING_STRATEGY.md) — gates, isolation, regression ownership, remaining gaps
 - [Security model](docs/SECURITY_MODEL.md) — trust boundaries, implementation status, release blockers
