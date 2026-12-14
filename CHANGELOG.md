@@ -20,7 +20,14 @@ of the unsupported private development milestone.
   `[storage] expire_raw = true`. This enables removal of **existing** eligible
   traces at the next capture or `agtrace prune --apply`.
 
+### Fixed
+- Interactive pipelines preserve `$$`, `$!`, visible jobs and the shell's
+  in-memory history. A failed builtin in a live pipeline now sends its
+  diagnostic to the selected file descriptor.
+
 ### Changed
+- Run the development workflows, terminal job-control tests and interactive
+  Bash comparisons in both CI and the release test gate.
 - Align the tagged-release gates and documentation with the repository's public
   launch. Future publication remains fail-closed on an exact annotated tag,
   public visibility, checksums, and Apple signing/notarization, and verifies

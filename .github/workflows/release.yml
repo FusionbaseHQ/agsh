@@ -44,8 +44,7 @@ jobs:
           fi
           tests/release/run.sh
 
-  # Gate: the tagged commit must pass the workspace tests on both platforms.
-  # (Full behavioral suites run in ci.yml on every push to main.)
+  # Run the workspace, workflow and shell compatibility tests on both platforms.
   test:
     name: test gate (${{ matrix.os }})
     needs: validate
@@ -85,6 +84,8 @@ jobs:
         run: AGSH_REQUIRE_ROSETTA_CHECK=1 scripts/check-rosetta.sh
       - name: cargo test
         run: cargo test --workspace --locked --verbose
+      - name: development workflows
+        run: python3 tests/workflows/run.py
       - name: golden checks
         run: python3 tests/checks/run.py tests/checks/*.agsh
       - name: differential vs bash
@@ -92,7 +93,10 @@ jobs:
       - name: POSIX vs sh
         run: python3 tests/differential/posix.py
       - name: interactive (PTY) tests
-        run: python3 tests/interactive/run.py
+        run: |
+          python3 tests/interactive/run.py
+          python3 tests/workflows/terminal.py
+          python3 tests/differential/interactive.py
 
   # Compilation runs without signing or publication credentials. macOS payloads
   # are handed to the isolated signing job as data; Linux archives are final.

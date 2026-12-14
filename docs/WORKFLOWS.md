@@ -31,6 +31,20 @@ over the private socket. A stopped worker has no completed status vector.
 The parent tracks the worker as the job. Direct external pipelines retain
 individual child state.
 
+For example, after starting a background job, `echo "$$ $!" | cat` prints
+the same shell and job IDs as the direct command. `jobs -p | cat` asks the
+parent to format the job list. Only the parent owns those jobs. A piped
+`wait` cannot reap them. `history | tail` reads the interactive shell's
+in-memory history, including the current command once. Clearing history
+inside the worker affects only its copy. Private sessions skip the transfer.
+
+One reader thread per active mixed foreground worker answers requests on
+the existing socket, including after a stop and resume. The first history
+request takes a snapshot. The parent releases the store lock before sending
+bounded records. The worker keeps at most 50,000 entries and 32 MiB of
+history. Commands that do not use history avoid the copy. A direct command
+or an all-external pipeline needs no such thread.
+
 **Limits.** Commands that must mutate the current interpreter, including
 a final shell reader, and nested or captured execution do not all have
 independent foreground groups. Mixed heredocs stay on the existing path.
@@ -109,6 +123,7 @@ from the agsh repository.
 ```sh
 scripts/check.sh
 scripts/check-interactive.sh
+AGSH_STRESS_ROUNDS=20 python3 tests/workflows/terminal.py -v Projects.test_nested_pipeline_job_control
 python3 tests/workflows/terminal.py -v Projects.check_vim
 cargo test --release --locked -p agsh-exec --lib profile_snapshot_diff -- --ignored --nocapture
 ```
@@ -128,18 +143,37 @@ python3 scripts/check-agsh-macos.py ../agsh/target
 python3 scripts/check-agsh-macos.py "/Applications/Agents UI.app"
 ```
 
-| Check | macOS 27.2.1 arm64, Rust 1.96.1 | Ubuntu 22.04.5 arm64 container, Rust 1.98.0 |
+### Local verification before release
+
+Both workspace runs used the pinned Rust 1.96.1 toolchain. The Ubuntu
+container used a temporary project copy, vendored dependencies and no
+network during builds and tests.
+
+| Check | macOS 27.2.1 arm64 | Ubuntu 22.04.5 arm64 |
 | --- | ---: | ---: |
-| Workspace tests passed | 1,195 | 1,178 |
+| Workspace tests passed | 1,199 | 1,182 |
 | Development workflows | 9 | 9 |
 | Golden checks | 38 | 38 |
 | POSIX comparisons | 54 | 54 |
-| Bash matches | 225 | 225 |
+| Bash matches | 226 | 226 |
+| Interactive Bash state comparisons | 7 | 7 |
 | Editor PTY checks | 85 | 85 |
-| Controlling-terminal workflows | 8 | 8 |
+| Controlling-terminal workflows | 12 | 12 |
 
 Each workspace run excludes the manual timing test. The existing expected
 Bash difference for `echo hi 1>&-` remains, with zero new differences.
-macOS also passed formatting, Clippy with warnings denied, release and
-installer checks, and Rosetta handoff. Ubuntu ran offline in Docker with
-a temporary project copy and vendored locked dependencies.
+Both systems passed formatting, Clippy with warnings denied, release
+validation and installer checks. macOS also passed the Rosetta handoff.
+
+The four optimized targets covered macOS and Linux on arm64 and x86_64.
+Each ran shell and helper checks, loaded the interception library, ran the
+development workflows and interactive Bash comparison, and passed 20 rounds
+of nested-shell job control. The Linux shell and helper passed static-link
+checks. Both Linux dry-run archives passed checksum, extraction and execution
+checks. Temporary macOS copies used ad hoc signatures for hardened-runtime
+tests. The x86_64 binaries ran under translation on Apple silicon. Native
+Intel hosts and hosted CI remain unverified.
+
+One extra Rosetta run did not produce the expected Git trace file for
+`agcontext --json`. Ten isolated repetitions and a complete rerun passed
+with the same timeout. The cause remains unconfirmed.
