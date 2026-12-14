@@ -362,6 +362,10 @@ const MAX_BACKGROUND_SNAPSHOT_VALUE_DEPTH: usize = 64;
 #[serde(deny_unknown_fields)]
 struct BackgroundSnapshot {
     version: u8,
+    #[serde(default)]
+    shell_pid: Option<u32>,
+    #[serde(default)]
+    last_bg_pid: Option<u32>,
     arg0: String,
     vars: BTreeMap<String, String>,
     exported_vars: Vec<String>,
@@ -929,6 +933,7 @@ pub enum JobState {
 }
 
 mod jobs;
+mod pipeline;
 mod retention;
 pub use jobs::Job;
 
@@ -1150,10 +1155,10 @@ pub struct ShellState {
     abbreviations: BTreeMap<String, String>,
     functions: BTreeMap<String, ShellFunction>,
     history: Arc<Mutex<HistoryStore>>,
+    private: bool,
     /// When the history store is not file-backed (non-interactive shells),
     /// read-only history consumers may additionally read the persistent
     /// history file. Unit tests disable this to stay hermetic.
-    private: bool,
     history_read_fallback: bool,
     path_cache: PathCache,
     path_cache_value: Option<String>,
@@ -1195,6 +1200,7 @@ pub struct ShellState {
     streaming_stdout: Option<StreamingStdout>,
     job_control: bool,
     pub(crate) terminal_worker: bool,
+    pipeline: Option<Arc<Mutex<pipeline::Worker>>>,
     jobs: Arc<Mutex<JobTable>>,
     interrupt: Arc<AtomicBool>,
     traces: Arc<Mutex<TraceStore>>,
@@ -1253,6 +1259,8 @@ pub struct ShellState {
     integer_vars: HashSet<String>,
     /// Active command allowlist (`confine`). `None` = unrestricted. Narrow-only.
     confine: Option<Arc<agsh_policy::AllowPolicy>>,
+    /// Logical shell identity for `$$`, distinct from the PID of a worker.
+    shell_pid: u32,
     /// PID of the most recent background command, for `$!`.
     last_bg_pid: std::cell::Cell<Option<u32>>,
     /// Current source line, for `$LINENO`.
@@ -1414,6 +1422,7 @@ impl ShellState {
             streaming_stdout: None,
             job_control: false,
             terminal_worker: false,
+            pipeline: None,
             jobs: Arc::new(Mutex::new(JobTable::default())),
             interrupt: Arc::new(AtomicBool::new(false)),
             traces: Arc::new(Mutex::new(TraceStore::default())),
@@ -1439,6 +1448,7 @@ impl ShellState {
             readonly_vars: HashSet::new(),
             integer_vars: HashSet::new(),
             confine: None,
+            shell_pid: std::process::id(),
             last_bg_pid: std::cell::Cell::new(None),
             current_line: std::cell::Cell::new(1),
             rng: std::cell::Cell::new(
@@ -1627,6 +1637,11 @@ impl ShellState {
     /// Register a temp file backing a process substitution.
     pub fn register_proc_sub_temp(&mut self, path: PathBuf) {
         self.proc_sub_temps.push(path);
+    }
+
+    /// Return the original shell PID (`$$`), including inside a worker.
+    pub(crate) fn shell_pid(&self) -> u32 {
+        self.shell_pid
     }
 
     /// Record the PID of the most recent background command (`$!`).
@@ -2673,7 +2688,11 @@ impl ShellState {
     }
 
     pub(crate) fn list_jobs(&self, args: &[String]) -> Vec<String> {
-        let Ok(mut table) = self.jobs.lock() else {
+        Self::list_table(&self.jobs, args)
+    }
+
+    fn list_table(jobs: &Mutex<JobTable>, args: &[String]) -> Vec<String> {
+        let Ok(mut table) = jobs.lock() else {
             return Vec::new();
         };
         // Refresh statuses first.
@@ -3242,6 +3261,8 @@ impl ShellState {
         integer_vars.sort();
         let snapshot = BackgroundSnapshot {
             version: BACKGROUND_SNAPSHOT_VERSION,
+            shell_pid: Some(self.shell_pid),
+            last_bg_pid: self.last_bg_pid(),
             arg0: self.arg0.clone(),
             vars: self.vars.clone(),
             exported_vars,
@@ -3315,6 +3336,8 @@ impl ShellState {
             .map(BackgroundActiveEnv::into_active)
             .transpose()?;
 
+        self.shell_pid = snapshot.shell_pid.unwrap_or_else(std::process::id);
+        self.last_bg_pid.set(snapshot.last_bg_pid);
         self.arg0 = snapshot.arg0;
         self.vars = snapshot.vars;
         self.values = self
@@ -3521,7 +3544,7 @@ impl ShellState {
         }
         if let Some(path) = history::default_history_path() {
             if let Ok(mut store) = self.history.lock() {
-                *store = HistoryStore::with_file(path, 50_000);
+                *store = HistoryStore::with_file(path, history::DEFAULT_MAX_ENTRIES);
             }
         }
     }
@@ -3537,7 +3560,7 @@ impl ShellState {
         line: impl Into<String>,
         output_mode: Option<OutputMode>,
     ) {
-        if self.private {
+        if self.private || self.pipeline.is_some() {
             return;
         }
         let line = line.into();
@@ -3578,6 +3601,9 @@ impl ShellState {
 
     /// Attach the exit code and wall-clock duration to the most recent command.
     pub fn finalize_history(&self, exit_code: i32, duration_ms: u64) {
+        if self.pipeline.is_some() {
+            return;
+        }
         if let Ok(mut store) = self.history.lock() {
             store.finalize_last(exit_code, duration_ms);
         }
@@ -3623,7 +3649,7 @@ impl ShellState {
             return in_memory;
         }
         let mut entries = history::default_history_path()
-            .map(|path| history::load_entries_read_only(&path, 50_000))
+            .map(|path| history::load_entries_read_only(&path, history::DEFAULT_MAX_ENTRIES))
             .unwrap_or_default();
         entries.append(&mut in_memory);
         entries
@@ -4367,6 +4393,22 @@ mod background_snapshot_tests {
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
     use std::time::Duration;
+
+    #[test]
+    fn shell_identity_and_background_pid_survive_subshell_handoff() {
+        let mut parent = ShellState::from_current_process();
+        parent.shell_pid = 4242;
+        parent.set_last_bg_pid(4243);
+        let mut child = ShellState::from_current_process();
+        child
+            .restore_background_snapshot(&parent.encode_background_snapshot().unwrap())
+            .unwrap();
+        assert_eq!(child.shell_pid(), 4242);
+        assert_eq!(child.last_bg_pid(), Some(4243));
+        assert_eq!(child.job_pgid("%1"), None);
+        child.set_last_bg_pid(4244);
+        assert_eq!(parent.last_bg_pid(), Some(4243));
+    }
 
     #[test]
     fn malformed_or_oversized_snapshot_does_not_mutate_state() {

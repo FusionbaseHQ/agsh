@@ -166,7 +166,8 @@ impl Default for HistoryStore {
     }
 }
 
-const DEFAULT_MAX: usize = 50_000;
+/// Entry cap shared by interactive history and its in-memory pipeline views.
+pub const DEFAULT_MAX_ENTRIES: usize = 50_000;
 const MAX_HISTORY_LINE_BYTES: usize = 1024 * 1024;
 const MAX_HISTORY_COMMAND_BYTES: usize = 256 * 1024;
 const MAX_HISTORY_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -512,7 +513,7 @@ impl HistoryStore {
         Self {
             entries: Arc::default(),
             path: None,
-            max: DEFAULT_MAX,
+            max: DEFAULT_MAX_ENTRIES,
             retained_bytes: 0,
         }
     }
@@ -917,6 +918,11 @@ pub struct HistorySnapshot {
 }
 
 impl HistorySnapshot {
+    /// Borrow the fixed generation without holding the interactive store lock.
+    pub fn entries(&self) -> &[HistoryEntry] {
+        &self.entries
+    }
+
     pub fn query(&self, query: &HistoryQuery, now: u64) -> Vec<HistoryMatch<&HistoryEntry>> {
         let limit = query.limit.max(1);
         let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();

@@ -864,6 +864,18 @@ pub fn run_builtin(
             format!("agsh: {name} is unavailable in a private session\n").into_bytes(),
         ));
     }
+    // Only the builtins that consult history need a copy from the interactive
+    // parent. This also covers invocations inside aliases and functions.
+    if matches!(name, "history" | "agcontext")
+        || (matches!(name, "agz" | "agjump") && !args.is_empty())
+        || (name == "agenv"
+            && matches!(
+                args.first().map(String::as_str),
+                Some("history" | "hist" | "restore")
+            ))
+    {
+        state.load_pipeline_history()?;
+    }
     match name {
         "cd" => builtin_cd(args, state),
         "pwd" => Ok(builtin_pwd(args, state)),
@@ -3347,7 +3359,13 @@ fn builtin_jobs(args: &[String], state: &ShellState) -> CommandOutcome {
             );
         }
     }
-    let mut out = state.list_jobs(args).join("\n");
+    let mut out = match state.pipeline_jobs(args) {
+        Ok(Some(rows)) => rows.join("\n"),
+        Ok(None) => state.list_jobs(args).join("\n"),
+        Err(error) => {
+            return CommandOutcome::captured(1, Vec::new(), format!("jobs: {error}\n").into_bytes())
+        }
+    };
     if !out.is_empty() {
         out.push('\n');
     }

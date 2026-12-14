@@ -22,12 +22,12 @@ END = b"\x1b]133;D;"
 
 
 class Terminal:
-    def __init__(self, cwd, env, *args):
+    def __init__(self, cwd, env, *args, program=BINARY):
         self.pending = b""
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             os.chdir(cwd)
-            os.execve(BINARY, [str(BINARY), "--norc", *args], env)
+            os.execve(program, [str(program), "--norc", *args], env)
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
 
     def until(self, text):
@@ -236,6 +236,108 @@ class Projects(unittest.TestCase):
         self.wait_foreground(s)
         s.send(b"\x04")
         s.finish()
+        s.eof()
+
+    def test_pipeline_history_is_local_and_read_only(self):
+        path = Path(self.env["AGSH_HISTORY_FILE"])
+        s = self.shell()
+        s.run("echo original-record")
+        # A concurrent tab has appended a line unknown to this shell.
+        with path.open("a") as out:
+            out.write(json.dumps({"command": "echo other-tab"}) + "\n")
+        s.run("history | cat > snapshot")
+        view = (self.cwd / "snapshot").read_text()
+        self.assertIn("echo original-record", view)
+        self.assertNotIn("other-tab", view)
+        self.assertEqual(view.count("history | cat > snapshot"), 1)
+        s.run("history -c | cat")
+        s.run("history list --json | cat > rich")
+        self.assertIn(b"original-record", (self.cwd / "rich").read_bytes())
+        s.eof()
+        saved = path.read_bytes()
+        self.assertEqual(saved.count(b"history | cat > snapshot"), 1)
+        private = self.shell("--private")
+        private.run("history | cat > empty")
+        self.assertEqual((self.cwd / "empty").read_bytes(), b"")
+        private.eof()
+        self.assertEqual(path.read_bytes(), saved)
+
+    def test_pipeline_jobs_are_display_only(self):
+        s = self.shell()
+        # Like the suspend/resume test, retry interrupted terminal reads on Darwin.
+        s.run("python3 -c 'import sys; sys.stdin.read()' &")
+        self.wait_stopped(s)
+        s.run("jobs -p > direct")
+        s.run("jobs -s -p %+ | cat > listed")
+        pid = (self.cwd / "direct").read_bytes()
+        self.assertTrue(pid.strip().isdigit())
+        self.assertEqual((self.cwd / "listed").read_bytes(), pid)
+        diagnostic = b"wait: %1: no such job"
+        self.assertEqual(s.run("wait %1 | cat").count(diagnostic + b"\r\n"), 1)
+        self.assertNotIn(diagnostic, s.run("wait %1 2> error | cat"))
+        self.assertNotIn(diagnostic, s.run("wait %1 2>&1 | cat > merged"))
+        for file in ("error", "merged"):
+            self.assertEqual((self.cwd / file).read_bytes(), diagnostic + b"\n")
+        self.assertIn(b"Stopped", s.run("jobs -s"))
+        s.start("fg")
+        self.wait_foreground(s)
+        s.send(b"\x04")
+        s.finish()
+        s.eof()
+
+    def test_history_request_after_resume(self):
+        # Hold the worker before its first history request, then resume it
+        # through the job table after the initial foreground wait has returned.
+        s = self.shell()
+        gate = self.cwd / "gate"
+        os.mkfifo(gate)
+        with os.fdopen(os.open(gate, os.O_RDWR | os.O_NONBLOCK), "wb", buffering=0) as writer:
+            s.run("echo before-suspend")
+            s.run("""delayed() { sh -c 'echo poised >&2; read reply < gate'; history; }""")
+            s.start("delayed | cat")
+            s.until(b"poised\r\n")
+            s.send(b"\x1a")
+            s.finish(128 + signal.SIGTSTP)
+            writer.write(b"go\n")
+            self.assertIn(b"echo before-suspend", s.run("fg"))
+        s.eof()
+
+    def test_nested_pipeline_job_control(self):
+        rounds = int(os.environ.get("AGSH_STRESS_ROUNDS", "4"))
+        self.assertTrue(1 <= rounds <= 100)
+        s = self.shell()
+        for iteration in range(rounds):
+            with self.subTest(iteration=iteration):
+                s.start("'" + str(BINARY) + "' --norc --private")
+                s.until(PROMPT)
+                nested = os.tcgetpgrp(s.fd)
+                self.assertNotEqual(nested, s.pid)
+                s.start("echo ready | sh -c 'cat; exec sleep 15'")
+                s.until(b"ready\r\n")
+                job = os.tcgetpgrp(s.fd)
+                self.assertNotIn(job, (nested, s.pid))
+                s.send(b"\x1a")
+                s.finish(128 + signal.SIGTSTP)
+                self.assertEqual(os.tcgetpgrp(s.fd), nested)
+                self.assertIn(f"{job}\r\n".encode(), s.run("jobs -s -p | cat"))
+                s.start("fg")
+                for _ in range(300):
+                    if os.tcgetpgrp(s.fd) == job:
+                        break
+                    time.sleep(.01)
+                self.assertEqual(os.tcgetpgrp(s.fd), job)
+                s.send(b"\x03")
+                s.finish(130)
+                self.assertEqual(os.tcgetpgrp(s.fd), nested)
+                s.send(b"exit 0\r")
+                s.finish()
+                self.assertEqual(os.tcgetpgrp(s.fd), s.pid)
+                s.start("sh -c 'echo running; exec sleep 15' | cat")
+                s.until(b"running\r\n")
+                s.send(b"\x03")
+                s.finish(130)
+                self.assertEqual(os.tcgetpgrp(s.fd), s.pid)
+                self.echo_probe(s)
         s.eof()
 
     def test_project_history(self):

@@ -280,11 +280,19 @@ impl ShellState {
         &self,
         children: Vec<Child>,
         command: String,
+        worker_statuses: Option<std::sync::mpsc::Receiver<Vec<i32>>>,
     ) -> io::Result<(i32, Vec<i32>)> {
         let mut job = Job::new(children, command, self.pipefail());
         let result = job.wait(self, true);
-        let codes = job.stages.iter().map(Stage::code).collect();
-        if !matches!(job.state, JobState::Done(_)) {
+        let done = matches!(job.state, JobState::Done(_));
+        // A stopped worker may need the connection again after fg or bg.
+        // Never block the prompt waiting for it to send its status.
+        let codes = match worker_statuses {
+            Some(rx) if done => rx.recv_timeout(Duration::from_secs(1)).unwrap_or_default(),
+            Some(_) => Vec::new(),
+            None => job.stages.iter().map(Stage::code).collect(),
+        };
+        if !done {
             self.retain_job(job);
         }
         Ok((result?, codes))

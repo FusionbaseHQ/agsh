@@ -176,9 +176,8 @@ fn main() {
         agsh_exec::set_exec_launch_helper(exec_helper);
     }
     let mut state = ShellState::from_current_process();
-    // A foreground pipeline worker sends only its stage statuses over the
-    // existing state socket. This descriptor must never reach user programs.
-    let mut job_status = None;
+    // Only the foreground worker retains a close-on-exec copy of the
+    // private handoff socket for read-only queries and stage statuses.
     if options.background_state_stdin {
         if options.job_status && options.job_tty {
             let fd = std::os::fd::AsFd::as_fd(&std::io::stdin())
@@ -187,7 +186,7 @@ fn main() {
                     eprintln!("agsh: job status socket: {error}");
                     std::process::exit(1);
                 });
-            job_status = Some(std::os::unix::net::UnixStream::from(fd));
+            state.attach_pipeline(std::os::unix::net::UnixStream::from(fd));
         }
         if let Err(error) = agsh_exec::restore_background_snapshot_stdin(&mut state) {
             eprintln!("agsh: background state: {error}");
@@ -402,12 +401,7 @@ fn main() {
             Ok(code) => code,
             Err(error) => report_shell_error(&error),
         };
-        if let (Some(mut socket), Some(codes)) = (job_status, state.array("PIPESTATUS")) {
-            use std::io::Write;
-            if codes.len() <= 1024 {
-                let _ = socket.write_all(codes.join(" ").as_bytes());
-            }
-        }
+        state.finish_pipeline();
         run_exit_trap(&mut executor, &mut state, &exec_options);
         std::process::exit(code);
     }

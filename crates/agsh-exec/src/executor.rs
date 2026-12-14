@@ -2226,15 +2226,19 @@ fn launch_job_shell(
     drop(command);
     let handoff_result = handoff_background_snapshot(&mut handoff, &snapshot);
     if let Err(error) = handoff_result {
-        if let Some(pgid) = rustix::process::Pid::from_raw(child.id() as i32) {
-            let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
-        }
-        terminate_child(&mut child);
+        terminate_job_shell(&mut child);
         return Err(ShellError::execution(format!(
             "background state handoff failed: {error}"
         )));
     }
     Ok((child, handoff))
+}
+
+fn terminate_job_shell(child: &mut Child) {
+    if let Some(pgid) = rustix::process::Pid::from_raw(child.id() as i32) {
+        let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+    }
+    terminate_child(child);
 }
 
 fn stdio_for_capture_destination(destination: &CaptureDestination) -> io::Result<Stdio> {
@@ -8985,7 +8989,8 @@ fn run_external(
                     return Err(error.into());
                 }
             }
-            let (code, _) = state.foreground_children(vec![child], invocation.argv.join(" "))?;
+            let (code, _) =
+                state.foreground_children(vec![child], invocation.argv.join(" "), None)?;
             return Ok(CommandOutcome::captured(code, Vec::new(), Vec::new()));
         }
         let mut child = spawn_external_command(&mut command, spawn_path)?;
@@ -9042,16 +9047,16 @@ fn run_pipeline(
             pipeline.commands.last().unwrap().span,
         ) {
             if let Some(source) = graph.source.get(first.start..last.end) {
-                let (child, socket) = launch_job_shell(source, state, true)?;
-                let (code, _) = state.foreground_children(vec![child], source.to_owned())?;
-                // A stopped job still owns its socket. Never block the prompt.
-                socket.set_nonblocking(true)?;
-                let mut reply = String::new();
-                let _ = socket.take(8192).read_to_string(&mut reply);
-                let mut codes: Vec<i32> = reply
-                    .split_whitespace()
-                    .filter_map(|s| s.parse().ok())
-                    .collect();
+                let (mut child, socket) = launch_job_shell(source, state, true)?;
+                let statuses = match state.serve_pipeline(socket) {
+                    Ok(statuses) => statuses,
+                    Err(error) => {
+                        terminate_job_shell(&mut child);
+                        return Err(error.into());
+                    }
+                };
+                let (code, mut codes) =
+                    state.foreground_children(vec![child], source.to_owned(), Some(statuses))?;
                 if codes.len() != pipeline.commands.len() {
                     codes = vec![code];
                 }
@@ -10177,8 +10182,16 @@ fn capture_destination_from_streaming_target(
         StreamingOutputTarget::File(file) => {
             Ok(CaptureDestination::File(Arc::new(file.try_clone()?)))
         }
-        StreamingOutputTarget::Inherit(InheritedOutput::Stdout) => Ok(CaptureDestination::Stdout),
-        StreamingOutputTarget::Inherit(InheritedOutput::Stderr) => Ok(CaptureDestination::Stderr),
+        // A live stage must write inherited descriptors too. Logical Stdout
+        // and Stderr leave builtin bytes in its outcome, which the pipeline
+        // discards after collecting the exit status.
+        StreamingOutputTarget::Inherit(stream) => {
+            let fd = match stream {
+                InheritedOutput::Stdout => io::stdout().as_fd().try_clone_to_owned()?,
+                InheritedOutput::Stderr => io::stderr().as_fd().try_clone_to_owned()?,
+            };
+            Ok(CaptureDestination::File(Arc::new(File::from(fd))))
+        }
         StreamingOutputTarget::Null => Ok(CaptureDestination::Discard),
         StreamingOutputTarget::Pipe { kind, writer } => Ok(CaptureDestination::Pipe {
             kind: *kind,
@@ -10498,7 +10511,7 @@ fn run_streaming_external_pipeline(
             .map(|stage| stage.invocation.argv.join(" "))
             .collect::<Vec<_>>()
             .join(" | ");
-        let (code, statuses) = state.foreground_children(children, label)?;
+        let (code, statuses) = state.foreground_children(children, label, None)?;
         record_pipestatus(state, &statuses);
         return Ok(CommandOutcome::captured(code, Vec::new(), Vec::new()));
     }
@@ -12933,7 +12946,7 @@ fn expand_substitution_fragments(
         if chars[i] == '$' {
             push_fragment(
                 &mut fragments,
-                ExpansionFragment::expanded(std::process::id().to_string(), split_expansions),
+                ExpansionFragment::expanded(state.shell_pid().to_string(), split_expansions),
             );
             i += 1;
             continue;

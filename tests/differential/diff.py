@@ -111,6 +111,7 @@ TESTS = [
  ("special $@ count", 'set -- a b c; for x in "$@"; do echo $x; done'),
  ("special $0", 'echo ${0:+has0}'),
  ("special $$", 'echo $$ | grep -qE "^[0-9]+$" && echo ok'),
+ ("background $$", 'original=$$; test "$original" = "$$" & wait "$!" && echo stable'),
  ("arith add", 'echo $((2+3))'),
  ("arith precedence", 'echo $((2+3*4))'),
  ("arith paren", 'echo $(( (2+3)*4 ))'),
