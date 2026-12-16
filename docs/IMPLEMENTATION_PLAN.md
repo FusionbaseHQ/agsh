@@ -6,7 +6,7 @@ because types or command-line syntax exist for it.
 
 ## Release stance
 
-`agsh` 0.2.0 is the first supported public **pre-1.0 preview**. The local
+`agsh` 0.3.0 is a supported public **pre-1.0 preview**. The local
 interactive shell, command executor, output layer, and keep broker have broad
 automated coverage on macOS and Ubuntu, but the project does not claim complete
 POSIX/Bash compatibility or general production maturity. Optional capabilities
