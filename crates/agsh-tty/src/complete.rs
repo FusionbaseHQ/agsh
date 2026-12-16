@@ -658,6 +658,7 @@ fn builtin_description(name: &str) -> Option<&'static str> {
         "sessions" => "list/resume Claude & Codex sessions for this folder",
         "history" => "search, inspect, and navigate command history",
         "umask" => "set the file-creation mask",
+        "hash" => "remember or forget command locations",
         "set" => "set shell options and positionals",
         _ => return None,
     })

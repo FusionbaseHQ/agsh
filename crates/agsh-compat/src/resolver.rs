@@ -20,6 +20,7 @@ pub const REQUIRED_BUILTINS: &[&str] = &[
     "kill",
     "history",
     "type",
+    "hash",
     "which",
     "command",
     "external",

@@ -190,6 +190,8 @@ TESTS = [
  ("cd end of options", 'mkdir ./-src; cd -- -src && echo "${PWD##*/}" && cd - >/dev/null && echo "${OLDPWD##*/}"'),
  ("cd logical and physical", 'ln -s dir1 link; cd -L link; pwd -L | grep -q /link && echo logical; pwd -P | grep -q /dir1 && echo physical; cd ..; cd -P link && echo "${PWD##*/}"'),
  ("cd failed keeps state", 'cd dir1; before=$PWD; last=$OLDPWD; cd -- missing 2>/dev/null || echo failed; test "$PWD" = "$before" && test "$OLDPWD" = "$last" && echo ok'),
+ ("hash without PATH", 'PATH=/nonexistent; hash -r 2>/dev/null; echo $?; hash -r -- && echo ok'),
+ ("hash names", 'hash ls; echo $?; hash no_such_command_x 2>/dev/null; echo $?; hash cd /any/path; echo $?; hash -Z 2>/dev/null; echo $?'),
  ("type all matches", 'echo x >dir1/fixture; echo y >dir2/fixture; chmod +x dir1/fixture dir2/fixture; PATH=dir1:dir2; type -a fixture; command -v fixture'),
  ("cd relative", 'cd dir1 && pwd | grep -q dir1 && echo ok'),
  ("cd dash", 'cd dir1; cd dir2; cd - >/dev/null; pwd | grep -q dir1 && echo ok'),

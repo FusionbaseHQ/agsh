@@ -35,6 +35,7 @@ pub fn builtin_names() -> &'static [&'static str] {
         "true",
         "false",
         "type",
+        "hash",
         "which",
         "command",
         "external",
@@ -482,6 +483,7 @@ pub fn is_builtin(name: &str) -> bool {
             | "true"
             | "false"
             | "type"
+            | "hash"
             | "which"
             | "command"
             | "external"
@@ -904,6 +906,7 @@ pub fn run_builtin(
         "true" => Ok(CommandOutcome::captured(0, Vec::new(), Vec::new())),
         "false" => Ok(CommandOutcome::captured(1, Vec::new(), Vec::new())),
         "type" => builtin_type(args, state),
+        "hash" => Ok(builtin_hash(args, state)),
         "which" => builtin_which(args, state),
         "command" => builtin_command(args, state),
         "alias" => builtin_alias(args, state),
@@ -4033,6 +4036,57 @@ fn pad_number(sign: &str, body: &str, width: Option<usize>, left: bool, zero: bo
     } else {
         format!("{}{combined}", " ".repeat(fill))
     }
+}
+
+/// POSIX `hash`: list, fill or (`-r`) forget remembered command locations.
+/// Virtual environments call `hash -r` after changing PATH.
+fn builtin_hash(args: &[String], state: &mut ShellState) -> CommandOutcome {
+    let mut names = args;
+    let mut reset = false;
+    while let Some((flag, rest)) = names.split_first() {
+        match flag.as_str() {
+            "--" => {
+                names = rest;
+                break;
+            }
+            "-r" => reset = true,
+            _ if flag.starts_with('-') => {
+                return CommandOutcome::captured(
+                    2,
+                    Vec::new(),
+                    format!(
+                        "agsh: hash: {flag}: unsupported option\nusage: hash [-r] [name ...]\n"
+                    )
+                    .into_bytes(),
+                )
+            }
+            _ => break,
+        }
+        names = rest;
+    }
+    if reset {
+        state.clear_path_cache();
+    } else if names.is_empty() {
+        let mut out = String::new();
+        for path in state.hashed_paths() {
+            out.push_str(&format!("{}\n", path.display()));
+        }
+        return CommandOutcome::captured(0, out.into_bytes(), Vec::new());
+    }
+    let path_value = state.lookup("PATH").map(str::to_owned);
+    let mut err = String::new();
+    for name in names {
+        if name.contains('/') || is_builtin(name) || state.function(name).is_some() {
+            continue;
+        }
+        match Resolver::default().resolve_external_only(name, path_value.as_deref()) {
+            Some(CommandResolution::External(path)) => {
+                state.cache_path_lookup(path_value.clone().unwrap_or_default(), name, path);
+            }
+            _ => err.push_str(&format!("agsh: hash: {name}: not found\n")),
+        }
+    }
+    CommandOutcome::captured(i32::from(!err.is_empty()), Vec::new(), err.into_bytes())
 }
 
 fn builtin_type(args: &[String], state: &ShellState) -> Result<CommandOutcome, ShellError> {

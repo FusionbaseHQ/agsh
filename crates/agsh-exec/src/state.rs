@@ -3748,7 +3748,11 @@ impl ShellState {
         }
     }
 
-    fn clear_path_cache(&mut self) {
+    pub(crate) fn hashed_paths(&self) -> Vec<&PathBuf> {
+        self.path_cache.paths()
+    }
+
+    pub(crate) fn clear_path_cache(&mut self) {
         self.path_cache.clear();
         self.path_cache_value = None;
     }

@@ -29,6 +29,8 @@ terminal job control, private sessions and a more responsive editor.
   `[storage] expire_raw = true`. This enables removal of **existing** eligible
   traces at the next capture or `agtrace prune --apply`.
 - `cd -L`/`-P`, `pwd -L`/`-P`, `cd --` and `type -a`.
+- The POSIX `hash` builtin. Activation scripts from Python 3.12 and later call
+  `hash -r`, which failed on Linux.
 
 ### Changed
 - The interactive default output mode from `token.toml` applies only at a

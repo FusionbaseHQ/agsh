@@ -23,6 +23,10 @@ impl PathCache {
         self.entries.remove(name)
     }
 
+    pub fn paths(&self) -> Vec<&PathBuf> {
+        self.entries.values().collect()
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
