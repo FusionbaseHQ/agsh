@@ -236,7 +236,7 @@ startup:
 | shell script, piped script, or `source` file | 64 MiB |
 | interactive rc file | 1 MiB |
 | single bracketed paste | 1 MiB |
-| glob expansion per invocation | depth 64, 250,000 visits, 100,000 matches, 8 MiB of names |
+| recursive `**` expansion per command or array literal | depth 64, 5,000,000 visits, 1,000,000 matches, 128 MiB of names. Other patterns are not limited |
 | `sessions` discovery per provider | 32,768 entries visited, 2,000 results, 64 MiB total reads, 1 MiB per head read |
 | `token.toml` | 1 MiB |
 | `theme.toml` | 256 KiB |

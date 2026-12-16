@@ -2112,6 +2112,11 @@ impl ShellState {
         self.should_exit = true;
     }
 
+    /// Keep the interactive shell open after an exit request.
+    pub fn cancel_exit(&mut self) {
+        self.should_exit = false;
+    }
+
     pub(crate) fn request_return(&mut self, code: i32) {
         self.return_request = Some(code);
     }

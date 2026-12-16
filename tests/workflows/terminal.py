@@ -197,6 +197,28 @@ class Projects(unittest.TestCase):
         self.echo_probe(s)
         s.eof()
 
+    def test_exit_warns_about_stopped_jobs(self):
+        warning = b"there are stopped jobs"
+        s = self.shell()
+        s.run("trap 'echo left > trap-ran' EXIT")
+        s.start("cat")
+        self.wait_foreground(s)
+        s.send(b"\x1a")
+        s.finish(128 + signal.SIGTSTP)
+        # The first attempt warns, and an ordinary command in between re-arms it.
+        for _ in range(2):
+            s.start("exit 3")
+            s.until(END + b"3\x07")
+            s.until(warning)
+            s.until(PROMPT)
+            self.assertIn(b"Stopped", s.run("jobs -s"))
+        s.send(b"\x04")
+        s.until(warning)
+        s.until(PROMPT)
+        self.assertFalse((self.cwd / "trap-ran").exists())
+        s.eof()
+        self.assertTrue((self.cwd / "trap-ran").exists())
+
     def test_one_stage_stops(self):
         s = self.shell()
         s.run("sh -c 'kill -STOP $$; echo resumed' | cat", 128 + signal.SIGSTOP)

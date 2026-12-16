@@ -2533,7 +2533,7 @@ fn run_pipeline_item_inner(
         let mut expansion_prefix =
             take_pre_invocation_substitution_stderr(state, options.output_mode.should_capture())?;
         if invocation.argv.is_empty() {
-            let stderr = apply_shell_assignments(&invocation.assignments, state);
+            let stderr = apply_shell_assignments(&invocation.assignments, state)?;
             // A redirection with no command still opens its input/output target
             // (`< missing` fails; `> file` creates/truncates it).
             let _redirected_stdin =
@@ -2571,19 +2571,32 @@ fn run_pipeline_item_inner(
     run_pipeline(graph, pipeline, state, options, stream_raw_to_parent)
 }
 
-fn apply_shell_assignments(assignments: &[Assignment], state: &mut ShellState) -> Vec<u8> {
+fn apply_shell_assignments(
+    assignments: &[Assignment],
+    state: &mut ShellState,
+) -> Result<Vec<u8>, ShellError> {
     let mut stderr = Vec::new();
     for assignment in assignments {
-        if let Some(message) = apply_assignment(state, assignment) {
+        if let Some(message) = apply_assignment(state, assignment)? {
             stderr.extend_from_slice(message.as_bytes());
         }
     }
-    stderr
+    Ok(stderr)
+}
+
+/// Prefix assignments on a function or builtin must still reach the caller's
+/// cleanup of temporary bindings, so an expansion error becomes a diagnostic.
+fn apply_prefix_assignment(state: &mut ShellState, assignment: &Assignment) -> Option<String> {
+    apply_assignment(state, assignment).unwrap_or_else(|error| Some(format!("agsh: {error}\n")))
 }
 
 /// Apply one assignment, handling array literals (`a=(x y z)`), element
-/// assignment (`a[i]=v`), append (`+=`), and plain scalars.
-fn apply_assignment(state: &mut ShellState, assignment: &Assignment) -> Option<String> {
+/// assignment (`a[i]=v`), append (`+=`), and plain scalars. An expansion error
+/// leaves the existing binding untouched.
+fn apply_assignment(
+    state: &mut ShellState,
+    assignment: &Assignment,
+) -> Result<Option<String>, ShellError> {
     let mut name = assignment.name.as_str();
     let append = name.ends_with('+');
     if append {
@@ -2594,7 +2607,7 @@ fn apply_assignment(state: &mut ShellState, assignment: &Assignment) -> Option<S
     let base_name = name.split('[').next().unwrap_or(name);
     if state.is_readonly(base_name) {
         state.set_command_substitution_status(1);
-        return Some(format!("agsh: {base_name}: readonly variable\n"));
+        return Ok(Some(format!("agsh: {base_name}: readonly variable\n")));
     }
 
     // Subscript element: `a[index]=value`.
@@ -2606,13 +2619,13 @@ fn apply_assignment(state: &mut ShellState, assignment: &Assignment) -> Option<S
                 // Associative key: literal string (negative arith handled below
                 // only for indexed arrays).
                 state.set_assoc_element(base, sub.to_string(), assignment.value.clone(), append);
-                return None;
+                return Ok(None);
             }
             let raw = eval_arithmetic(sub, state).unwrap_or(0);
             let len = state.array(base).map(<[String]>::len).unwrap_or(0) as i64;
             let index = if raw < 0 { (len + raw).max(0) } else { raw } as usize;
             state.set_array_element(base, index, assignment.value.clone(), append);
-            return None;
+            return Ok(None);
         }
     }
 
@@ -2625,13 +2638,13 @@ fn apply_assignment(state: &mut ShellState, assignment: &Assignment) -> Option<S
         .unwrap_or("");
     if raw.starts_with('(') && raw.ends_with(')') && assignment.value.starts_with('(') {
         let inner = &raw[1..raw.len() - 1];
-        let elements = expand_array_elements(inner, state);
+        let elements = expand_array_elements(inner, state)?;
         if state.is_assoc(name) {
             state.set_assoc(name, assoc_pairs_from_elements(&elements), append);
         } else {
             state.set_array(name, elements, append);
         }
-        return None;
+        return Ok(None);
     }
 
     // Scalar (with optional append).
@@ -2649,7 +2662,7 @@ fn apply_assignment(state: &mut ShellState, assignment: &Assignment) -> Option<S
             Ok(value) => value.to_string(),
             Err(error) => {
                 state.set_command_substitution_status(1);
-                return Some(format!("agsh: {name}: {error}\n"));
+                return Ok(Some(format!("agsh: {name}: {error}\n")));
             }
         }
     } else if append {
@@ -2666,7 +2679,7 @@ fn apply_assignment(state: &mut ShellState, assignment: &Assignment) -> Option<S
     } else {
         state.try_set_var(name, value);
     }
-    None
+    Ok(None)
 }
 
 /// Expand the inner text of an array literal into elements, applying full
@@ -2793,10 +2806,11 @@ fn assoc_pairs_from_elements(elements: &[String]) -> Vec<(String, String)> {
     }
 }
 
-fn expand_array_elements(inner: &str, state: &mut ShellState) -> Vec<String> {
+fn expand_array_elements(inner: &str, state: &mut ShellState) -> Result<Vec<String>, ShellError> {
     let Ok(tokens) = agsh_core::lexer::lex(inner) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
+    let mut glob_budget = GlobBudget::default();
     let mut elements = Vec::new();
     for token in tokens {
         let segments = if token.segments.is_empty() {
@@ -2804,11 +2818,14 @@ fn expand_array_elements(inner: &str, state: &mut ShellState) -> Vec<String> {
         } else {
             token.segments.clone()
         };
-        if let Ok(fields) = expand_word_segments_to_argv_fields(&segments, state) {
-            elements.extend(fields);
-        }
+        elements.extend(expand_word_segments_to_argv_fields_with_pathname_glob(
+            &segments,
+            state,
+            true,
+            &mut glob_budget,
+        )?);
     }
-    elements
+    Ok(elements)
 }
 
 fn run_invocation(
@@ -4613,7 +4630,7 @@ fn run_function_invocation(
             prefix_failed = true;
             continue;
         }
-        if let Some(message) = apply_assignment(state, assignment) {
+        if let Some(message) = apply_prefix_assignment(state, assignment) {
             prefix_stderr.extend_from_slice(message.as_bytes());
             prefix_failed = true;
         } else {
@@ -5063,7 +5080,7 @@ fn run_shell_builtin_with_effective_stdin(
     let mut assignment_stderr = Vec::new();
     let mut assignment_failed = false;
     for assignment in &invocation.assignments {
-        if let Some(message) = apply_assignment(state, assignment) {
+        if let Some(message) = apply_prefix_assignment(state, assignment) {
             assignment_stderr.extend_from_slice(message.as_bytes());
             assignment_failed = true;
         } else {
@@ -6010,7 +6027,7 @@ fn run_exec_invocation(
         1
     };
     if invocation.argv.get(command_index).is_none() {
-        let stderr = apply_shell_assignments(&invocation.assignments, state);
+        let stderr = apply_shell_assignments(&invocation.assignments, state)?;
         return Ok(CommandOutcome::captured(
             state.last_command_substitution_status(),
             Vec::new(),
@@ -9495,7 +9512,7 @@ fn run_pipeline_command_invocation(
 
     let invocation = expand_invocation(invocation, state)?;
     if invocation.argv.is_empty() {
-        let stderr = apply_shell_assignments(&invocation.assignments, state);
+        let stderr = apply_shell_assignments(&invocation.assignments, state)?;
         let _redirected_stdin =
             redirected_stdin_from_expanded_redirections(&invocation.redirections)?;
         let mut outcome =
@@ -16540,11 +16557,16 @@ struct GlobOpts {
 }
 
 const MAX_GLOB_DEPTH: usize = 64;
+const MAX_GLOB_VISITS: usize = 5_000_000;
+const MAX_GLOB_MATCHES: usize = 1_000_000;
+const MAX_GLOB_BYTES: usize = 128 * 1024 * 1024;
 
-/// Shared by all patterns in one invocation. A limit is an expansion error,
-/// never a partially expanded argv or a literal/nullglob fallback.
+/// Shared by all recursive `**` patterns in one invocation. Other patterns
+/// have a fixed depth and stay unlimited. A limit is an expansion error, never
+/// a partially expanded argv or a literal/nullglob fallback.
 #[derive(Default)]
 struct GlobBudget {
+    recursive: bool,
     visits: usize,
     matches: usize,
     bytes: usize,
@@ -16552,8 +16574,11 @@ struct GlobBudget {
 
 impl GlobBudget {
     fn visit(&mut self, depth: usize) -> Result<(), ShellError> {
+        if !self.recursive {
+            return Ok(());
+        }
         self.visits += 1;
-        if depth > MAX_GLOB_DEPTH || self.visits > 250_000 {
+        if depth > MAX_GLOB_DEPTH || self.visits > MAX_GLOB_VISITS {
             return Err(ShellError::execution("glob traversal limit exceeded"));
         }
         Ok(())
@@ -16564,10 +16589,12 @@ impl GlobBudget {
             return Ok(());
         }
         let text = path.to_string_lossy();
-        self.matches += 1;
-        self.bytes += text.len() + 1;
-        if self.matches > 100_000 || self.bytes > 8 * 1024 * 1024 {
-            return Err(ShellError::execution("glob result limit exceeded"));
+        if self.recursive {
+            self.matches += 1;
+            self.bytes += text.len() + 1;
+            if self.matches > MAX_GLOB_MATCHES || self.bytes > MAX_GLOB_BYTES {
+                return Err(ShellError::execution("glob result limit exceeded"));
+            }
         }
         output.push(text.into_owned());
         Ok(())
@@ -16585,6 +16612,10 @@ fn expand_glob(
     let is_absolute = pattern.starts_with('/');
     let directory_only = pattern.ends_with('/');
     let parts = split_glob_parts(pattern, glob_mask);
+    budget.recursive = opts.globstar
+        && parts
+            .iter()
+            .any(|part| part.text == "**" && part.has_active_glob());
     let real_base = if is_absolute {
         PathBuf::from("/")
     } else {
@@ -24155,7 +24186,49 @@ mod tests {
         );
         assert!(result.is_err() || result.unwrap().exit_code != 0);
         assert!(!temp.join("partial").exists());
+
+        // An array must never silently receive a truncated or empty list.
+        state.set_array("kept", vec!["before".into()], false);
+        for source in ["kept=(**)", "kept+=(**)"] {
+            let error = exec
+                .run_graph(
+                    &parse_line(source).unwrap(),
+                    &mut state,
+                    &ExecutionOptions::default(),
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("glob traversal limit"));
+            assert_eq!(state.array("kept").unwrap(), ["before"]);
+        }
+        let outcome = exec
+            .run_graph(
+                &parse_line("tmp=(**) eval 'echo ran'").unwrap(),
+                &mut state,
+                &ExecutionOptions::default(),
+            )
+            .unwrap();
+        assert_eq!((outcome.exit_code, outcome.stdout.len()), (1, 0));
+        assert!(state.array("tmp").is_none());
         std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn only_recursive_globs_are_limited() {
+        let path = Path::new("match");
+        let mut budget = GlobBudget {
+            visits: MAX_GLOB_VISITS,
+            matches: MAX_GLOB_MATCHES,
+            bytes: MAX_GLOB_BYTES,
+            ..GlobBudget::default()
+        };
+        let mut output = Vec::new();
+        budget.visit(MAX_GLOB_DEPTH + 1).unwrap();
+        budget.emit(path, &mut output).unwrap();
+        assert_eq!(output, ["match"]);
+        budget.recursive = true;
+        assert!(budget.visit(0).is_err());
+        assert!(budget.emit(path, &mut output).is_err());
+        assert_eq!(output.len(), 1);
     }
 
     #[test]

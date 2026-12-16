@@ -496,6 +496,8 @@ fn main() {
     let mut sleep_watch = session_recorder
         .as_ref()
         .map(|_| (std::time::SystemTime::now(), std::time::Instant::now()));
+    // Set once leaving was refused. A second consecutive attempt succeeds.
+    let mut exit_warned = false;
 
     loop {
         let slept = sleep_watch.as_mut().and_then(|(wall, mono)| {
@@ -540,6 +542,7 @@ fn main() {
         }
         let mut line = match read_line(&prompt, &state) {
             Ok(Some(line)) => line,
+            Ok(None) if warn_stopped_jobs(&state, &mut exit_warned) => continue,
             Ok(None) => break,
             Err(error) => {
                 eprintln!("agsh: read error: {error}");
@@ -607,7 +610,11 @@ fn main() {
             run_hooks(&mut executor, &mut state, &exec_options, "chpwd", None);
         }
 
-        if state.should_exit() {
+        if !state.should_exit() {
+            exit_warned = false;
+        } else if warn_stopped_jobs(&state, &mut exit_warned) {
+            state.cancel_exit();
+        } else {
             break;
         }
     }
@@ -617,6 +624,17 @@ fn main() {
     if let Some(recorder) = &session_recorder {
         recorder.finish(state.last_status());
     }
+}
+
+/// Like Bash, refuse the first attempt to leave while jobs are stopped, since
+/// an editor suspended with Ctrl-Z would be killed with its unsaved changes.
+fn warn_stopped_jobs(state: &ShellState, warned: &mut bool) -> bool {
+    if *warned || !state.has_stopped_jobs() {
+        return false;
+    }
+    *warned = true;
+    eprintln!("agsh: there are stopped jobs (repeat to exit and end them)");
+    true
 }
 
 fn collect_cli_args() -> Result<Vec<String>, String> {

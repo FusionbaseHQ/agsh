@@ -272,6 +272,17 @@ impl ShellState {
         Ok(())
     }
 
+    /// Leaving the shell orphans stopped jobs, which the kernel then hangs up.
+    pub fn has_stopped_jobs(&self) -> bool {
+        self.job_control
+            && self.jobs.lock().is_ok_and(|mut table| {
+                table.jobs.iter_mut().any(|job| {
+                    job.poll();
+                    job.state == JobState::Stopped
+                })
+            })
+    }
+
     pub(crate) fn controls_terminal(&self) -> bool {
         self.job_control
     }

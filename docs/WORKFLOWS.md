@@ -14,6 +14,10 @@ editable. `jobs -p` lists group leaders, `jobs -l` includes the PID and
 in the background may stop again. Bring it to the foreground to enter data.
 Use `wait %1` or `wait "$!"` to collect a background status.
 
+The first `exit` or Ctrl-D with a stopped job prints a warning and keeps the
+shell open. A second consecutive attempt leaves. The operating system then
+hangs up the stopped jobs, so save your work in a suspended editor first.
+
 [Terminal ownership and waiting](../crates/agsh-exec/src/state/jobs.rs)
 are enabled only when the interactive shell owns its controlling terminal.
 The shell puts a raw external pipeline in one foreground group, keeps the
