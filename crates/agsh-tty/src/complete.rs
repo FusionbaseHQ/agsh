@@ -126,8 +126,61 @@ pub struct Completion {
     pub candidates: Vec<Candidate>,
 }
 
-/// Compute completion candidates for `line` at char position `cursor`.
+// A bounded worker queue shared by successive prompts. Busy/failed workers
+// may drop suggestions, never input. A receiver belongs to one editor request.
+pub(crate) enum Plan {
+    Ready(Completion),
+    Scan(Box<dyn FnOnce() -> Completion + Send>),
+    Commands(Completion, Box<dyn FnOnce() -> Completion + Send>),
+}
+
+pub(crate) fn dispatch<T: Send + 'static>(
+    task: impl FnOnce() -> T + Send + 'static,
+) -> Option<std::sync::mpsc::Receiver<T>> {
+    use std::sync::{mpsc, OnceLock};
+    type Job = Box<dyn FnOnce() + Send>;
+    static POOL: OnceLock<Vec<mpsc::SyncSender<Job>>> = OnceLock::new();
+    let workers = POOL.get_or_init(|| {
+        (0..2)
+            .filter_map(|_| {
+                let (send, receive) = mpsc::sync_channel::<Job>(1);
+                std::thread::Builder::new()
+                    .name("agsh-suggestions".into())
+                    .spawn(move || {
+                        while let Ok(job) = receive.recv() {
+                            job();
+                        }
+                    })
+                    .ok()?;
+                Some(send)
+            })
+            .collect()
+    });
+    let (send, receive) = mpsc::sync_channel(1);
+    let mut job: Job = Box::new(move || {
+        let _ = send.send(task());
+    });
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let first = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    for offset in 0..workers.len() {
+        let worker = &workers[first.wrapping_add(offset) % workers.len()];
+        match worker.try_send(job) {
+            Ok(()) => return Some(receive),
+            Err(mpsc::TrySendError::Full(j) | mpsc::TrySendError::Disconnected(j)) => job = j,
+        }
+    }
+    None
+}
+
+/// Synchronous API for non-editor callers.
 pub fn complete(line: &str, cursor: usize, state: &ShellState) -> Completion {
+    match plan(line, cursor, state) {
+        Plan::Ready(c) => c,
+        Plan::Scan(task) | Plan::Commands(_, task) => task(),
+    }
+}
+
+pub(crate) fn plan(line: &str, cursor: usize, state: &ShellState) -> Plan {
     let chars: Vec<char> = line.chars().collect();
     let cursor = cursor.min(chars.len());
 
@@ -149,10 +202,10 @@ pub fn complete(line: &str, cursor: usize, state: &ShellState) -> Completion {
 
     // $VAR completion.
     if word.starts_with('$') {
-        return Completion {
+        return Plan::Ready(Completion {
             start: word_start,
             candidates: variable_candidates(state, VariableCompletionStyle::DollarPrefixed),
-        };
+        });
     }
 
     // Redirection target -> files.
@@ -160,18 +213,41 @@ pub fn complete(line: &str, cursor: usize, state: &ShellState) -> Completion {
 
     if !after_redirect {
         if let Some(context) = assignment_value_context(&prev_tokens, &word, in_command_position) {
-            return Completion {
+            return Plan::Ready(Completion {
                 start: word_start + context.value_start,
                 candidates: assignment_value_candidates(state, &context.name),
-            };
+            });
         }
     }
 
     if in_command_position && !word.contains('/') && !after_redirect {
-        return Completion {
+        let mut candidates = command_candidates(state);
+        let cached = state.cached_command_names();
+        let ready = cached.is_none().then(|| Completion {
             start: word_start,
-            candidates: command_candidates(state, &word),
+            candidates: candidates.clone(),
+        });
+        let merge = move |names: std::sync::Arc<Vec<String>>| {
+            let seen: BTreeSet<_> = candidates.iter().map(|c| c.value.clone()).collect();
+            candidates.extend(
+                names
+                    .iter()
+                    .filter(|n| !seen.contains(*n))
+                    .map(|n| Candidate::new(n, CandidateKind::Command)),
+            );
+            Completion {
+                start: word_start,
+                candidates,
+            }
         };
+        if let Some(names) = cached {
+            return Plan::Ready(merge(names));
+        }
+        let scan = state.command_scan();
+        return Plan::Commands(
+            ready.expect("no cached command index"),
+            Box::new(move || merge(scan())),
+        );
     }
 
     // Programmable completion: a `complete -W` word list registered for this
@@ -189,10 +265,10 @@ pub fn complete(line: &str, cursor: usize, state: &ShellState) -> Completion {
                         _ => Candidate::new(w.clone(), CandidateKind::Command),
                     })
                     .collect();
-                return Completion {
+                return Plan::Ready(Completion {
                     start: word_start,
                     candidates,
-                };
+                });
             }
         }
     }
@@ -203,30 +279,49 @@ pub fn complete(line: &str, cursor: usize, state: &ShellState) -> Completion {
         } else {
             VariableCompletionStyle::BareName
         };
-        return Completion {
+        return Plan::Ready(Completion {
             start: word_start,
             candidates: variable_candidates(state, style),
-        };
+        });
     }
 
-    // git-aware completion.
-    if prev_tokens.first().map(String::as_str) == Some("git") && !after_redirect {
-        if let Some(c) = git_candidates(state, &prev_tokens) {
-            return Completion {
-                start: word_start,
-                candidates: c,
-            };
+    let git = prev_tokens.first().map(String::as_str) == Some("git") && !after_redirect;
+    if git && git_subcommand_index(&prev_tokens).is_none() {
+        return Plan::Ready(Completion {
+            start: word_start,
+            candidates: git_subcommands(),
+        });
+    }
+    let branches = git
+        && git_subcommand_index(&prev_tokens).is_some_and(|i| {
+            matches!(
+                prev_tokens[i].as_str(),
+                "checkout" | "switch" | "merge" | "rebase" | "branch" | "log" | "diff" | "reset"
+            )
+        });
+    let dirs_only = matches!(prev_tokens.last().map(String::as_str), Some("cd" | "pushd"));
+    let (prefix, file_start) = split_path(&chars, word_start, cursor);
+    let dir = candidate_directory(state, &prefix);
+    let cwd = state.cwd().to_owned();
+    Plan::Scan(Box::new(move || {
+        if branches {
+            let branches = agsh_index::git_branches(&cwd);
+            if !branches.is_empty() {
+                return Completion {
+                    start: word_start,
+                    candidates: branches
+                        .into_iter()
+                        .take(8192)
+                        .map(|name| Candidate::new(name, CandidateKind::Branch))
+                        .collect(),
+                };
+            }
         }
-    }
-
-    // Path completion (default, cd, redirections). `cd` restricts to dirs.
-    let dirs_only = prev_tokens.last().map(String::as_str) == Some("cd")
-        || prev_tokens.last().map(String::as_str) == Some("pushd");
-    let (dir_prefix, file_start) = split_path(&chars, word_start, cursor);
-    Completion {
-        start: file_start,
-        candidates: path_candidates(state, &dir_prefix, dirs_only),
-    }
+        Completion {
+            start: file_start,
+            candidates: path_candidates(&dir, dirs_only),
+        }
+    }))
 }
 
 /// Filter `candidates` by `word` and return indices ranked best-first. Prefix
@@ -366,6 +461,9 @@ fn assignment_value_builtin(command: &str) -> bool {
 }
 
 fn assignment_value_candidates(state: &ShellState, name: &str) -> Vec<Candidate> {
+    if state.is_private() || agsh_exec::is_sensitive_env_name(name) {
+        return Vec::new();
+    }
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for command in state
@@ -560,12 +658,13 @@ fn builtin_description(name: &str) -> Option<&'static str> {
         "sessions" => "list/resume Claude & Codex sessions for this folder",
         "history" => "search, inspect, and navigate command history",
         "umask" => "set the file-creation mask",
+        "hash" => "remember or forget command locations",
         "set" => "set shell options and positionals",
         _ => return None,
     })
 }
 
-fn command_candidates(state: &ShellState, _word: &str) -> Vec<Candidate> {
+fn command_candidates(state: &ShellState) -> Vec<Candidate> {
     let mut out: Vec<Candidate> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
 
@@ -588,21 +687,11 @@ fn command_candidates(state: &ShellState, _word: &str) -> Vec<Candidate> {
             out.push(Candidate::new(name.clone(), CandidateKind::Function));
         }
     }
-    let mut path_names: Vec<String> = state
-        .lookup("PATH")
-        .map(agsh_exec::suggest::path_executables)
-        .unwrap_or_default();
-    path_names.sort();
-    for name in path_names {
-        if seen.insert(name.clone()) {
-            out.push(Candidate::new(name, CandidateKind::Command));
-        }
-    }
     // Recent history commands, most-recent first. Skip multiline commands
     // (e.g. heredocs): they can't be inline-completed into a single-line buffer
     // and would break the dropdown layout.
     for cmd in state.history_recent(300).into_iter().rev() {
-        if cmd.contains('\n') || cmd.contains('\r') {
+        if cmd.contains('\n') || cmd.contains('\r') || agsh_exec::sensitive_assignment(&cmd) {
             continue;
         }
         if seen.insert(cmd.clone()) {
@@ -612,55 +701,34 @@ fn command_candidates(state: &ShellState, _word: &str) -> Vec<Candidate> {
     out
 }
 
-fn git_candidates(state: &ShellState, prev_tokens: &[String]) -> Option<Vec<Candidate>> {
-    // prev_tokens[0] == "git". Completing the subcommand (only "git" precedes)?
-    let Some(sub_index) = git_subcommand_index(prev_tokens) else {
-        const SUBS: &[&str] = &[
-            "add",
-            "branch",
-            "checkout",
-            "cherry-pick",
-            "clone",
-            "commit",
-            "diff",
-            "fetch",
-            "init",
-            "log",
-            "merge",
-            "pull",
-            "push",
-            "rebase",
-            "remote",
-            "reset",
-            "restore",
-            "show",
-            "stash",
-            "status",
-            "switch",
-            "tag",
-        ];
-        return Some(
-            SUBS.iter()
-                .map(|s| Candidate::new(*s, CandidateKind::Command))
-                .collect(),
-        );
-    };
-    let sub = prev_tokens[sub_index].as_str();
-    if matches!(
-        sub,
-        "checkout" | "switch" | "merge" | "rebase" | "branch" | "log" | "diff" | "reset"
-    ) {
-        let branches = agsh_index::git_branches(state.cwd());
-        if !branches.is_empty() {
-            return Some(
-                branches
-                    .into_iter()
-                    .map(|b| Candidate::new(b, CandidateKind::Branch))
-                    .collect(),
-            );
-        }
-    }
-    None
+fn git_subcommands() -> Vec<Candidate> {
+    const SUBS: &[&str] = &[
+        "add",
+        "branch",
+        "checkout",
+        "cherry-pick",
+        "clone",
+        "commit",
+        "diff",
+        "fetch",
+        "init",
+        "log",
+        "merge",
+        "pull",
+        "push",
+        "rebase",
+        "remote",
+        "reset",
+        "restore",
+        "show",
+        "stash",
+        "status",
+        "switch",
+        "tag",
+    ];
+    SUBS.iter()
+        .map(|s| Candidate::new(*s, CandidateKind::Command))
+        .collect()
 }
 
 /// Find the git subcommand token in `tokens` (`tokens[0] == "git"`), skipping global
@@ -717,7 +785,7 @@ fn split_path(chars: &[char], word_start: usize, cursor: usize) -> (String, usiz
     }
 }
 
-fn path_candidates(state: &ShellState, dir_prefix: &str, dirs_only: bool) -> Vec<Candidate> {
+fn candidate_directory(state: &ShellState, dir_prefix: &str) -> std::path::PathBuf {
     // Resolve the directory to read, honoring ~ and relative paths.
     let read_path = if dir_prefix.is_empty() {
         state.cwd().to_path_buf()
@@ -739,15 +807,27 @@ fn path_candidates(state: &ShellState, dir_prefix: &str, dirs_only: bool) -> Vec
         expanded
     };
 
-    let Ok(entries) = std::fs::read_dir(&read_path) else {
+    read_path
+}
+
+fn path_candidates(read_path: &std::path::Path, dirs_only: bool) -> Vec<Candidate> {
+    let Ok(entries) = std::fs::read_dir(read_path) else {
         return Vec::new();
     };
     let mut dirs: Vec<Candidate> = Vec::new();
     let mut files: Vec<Candidate> = Vec::new();
-    for entry in entries.flatten() {
+    let mut bytes = 0;
+    for entry in entries.take(8192).flatten() {
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
+        bytes += name.len();
+        if bytes > 1024 * 1024 {
+            break;
+        }
+        if name.chars().any(char::is_control) {
+            continue;
+        }
         if name.starts_with('.') {
             continue; // skip dotfiles unless explicitly requested (future)
         }
@@ -807,6 +887,26 @@ mod tests {
         // prefix but subseq c-a..t? cargo has c,a,r,g,o -> no 't'. So only cat +
         // scratch-cat (subseq). cat (prefix) ranks first.
         assert_eq!(cands[ranked[0]].value, "cat");
+    }
+
+    #[test]
+    fn delayed_provider_does_not_block_or_publish_after_cancellation() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (finished, done) = std::sync::mpsc::channel();
+        let request = dispatch(move || {
+            rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+            finished.send(()).unwrap();
+            Completion {
+                start: 0,
+                candidates: vec![],
+            }
+        })
+        .unwrap();
+        assert!(request.try_recv().is_err());
+        drop(request);
+        tx.send(()).unwrap();
+        done.recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
     }
 
     #[test]
@@ -886,6 +986,19 @@ mod tests {
             .candidates
             .iter()
             .any(|c| c.value == "MONGO_USER" && c.kind == CandidateKind::Variable));
+    }
+
+    #[test]
+    fn credentials_are_never_suggested_from_history_or_the_environment() {
+        let mut state = ShellState::from_current_process();
+        state.export_var("BUILD_API_KEY", "environment-secret");
+        state.record_history("export BUILD_API_KEY=old-secret");
+        assert!(assignment_value_candidates(&state, "BUILD_API_KEY").is_empty());
+        assert_eq!(state.history_suggest("export BUILD_API_KEY="), None);
+        state.record_history("true;export API_TOKEN=old-secret");
+        assert!(!command_candidates(&state)
+            .iter()
+            .any(|c| c.value.contains("old-secret")));
     }
 
     #[test]

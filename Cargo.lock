@@ -10,7 +10,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "agsh"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agsh-broker",
  "agsh-compat",
@@ -26,7 +26,7 @@ dependencies = [
 
 [[package]]
 name = "agsh-agent"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agsh-core",
  "agsh-output",
@@ -37,7 +37,7 @@ dependencies = [
 
 [[package]]
 name = "agsh-broker"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "nix",
  "rustix",
@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "agsh-compat"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agsh-core",
  "rustix",
@@ -55,11 +55,11 @@ dependencies = [
 
 [[package]]
 name = "agsh-core"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "agsh-exec"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agsh-broker",
  "agsh-compat",
@@ -70,6 +70,7 @@ dependencies = [
  "agsh-render",
  "agsh-store",
  "agsh-style",
+ "nix",
  "regex",
  "rustix",
  "serde",
@@ -79,21 +80,21 @@ dependencies = [
 
 [[package]]
 name = "agsh-index"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rustix",
 ]
 
 [[package]]
 name = "agsh-intercept"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "agsh-output"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agsh-core",
  "regex",
@@ -105,14 +106,14 @@ dependencies = [
 
 [[package]]
 name = "agsh-policy"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agsh-core",
 ]
 
 [[package]]
 name = "agsh-render"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agsh-style",
  "base64",
@@ -124,14 +125,14 @@ dependencies = [
 
 [[package]]
 name = "agsh-signal"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "agsh-store"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agsh-core",
  "agsh-output",
@@ -142,7 +143,7 @@ dependencies = [
 
 [[package]]
 name = "agsh-style"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rustix",
  "serde",
@@ -151,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "agsh-tty"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agsh-core",
  "agsh-exec",
@@ -159,6 +160,8 @@ dependencies = [
  "agsh-style",
  "rustix",
  "signal-hook",
+ "unicode-segmentation",
+ "unicode-width",
 ]
 
 [[package]]
@@ -488,9 +491,9 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "rustix"
-version = "1.1.4"
+version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6fe4565b9518b83ef4f91bb47ce29620ca828bd32cb7e408f0062e9930ba190"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
 dependencies = [
  "bitflags 2.13.0",
  "errno",
@@ -537,9 +540,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.150"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -644,6 +647,18 @@ name = "unicode-ident"
 version = "1.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
+
+[[package]]
+name = "unicode-segmentation"
+version = "1.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
+
+[[package]]
+name = "unicode-width"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "weezl"

@@ -1,6 +1,8 @@
 //! A single-line edit buffer over Unicode scalar values, with cursor motions
 //! and a kill-ring. Pure and unit-testable; the editor wires it to the terminal.
 
+use unicode_segmentation::UnicodeSegmentation;
+
 #[derive(Debug, Default, Clone)]
 pub struct LineBuffer {
     chars: Vec<char>,
@@ -46,10 +48,7 @@ impl LineBuffer {
     }
 
     pub fn insert_str(&mut self, s: &str) {
-        for c in s.chars() {
-            self.chars.insert(self.cursor, c);
-            self.cursor += 1;
-        }
+        self.replace_range(self.cursor, self.cursor, s);
     }
 
     /// Replace the char range `start..end` with `text`, leaving the cursor after
@@ -70,25 +69,37 @@ impl LineBuffer {
 
     pub fn backspace(&mut self) {
         if self.cursor > 0 {
-            self.cursor -= 1;
-            self.chars.remove(self.cursor);
+            let end = self.cursor;
+            self.left();
+            self.chars.drain(self.cursor..end);
         }
     }
 
     pub fn delete(&mut self) {
         if self.cursor < self.chars.len() {
-            self.chars.remove(self.cursor);
+            let end = self.next_boundary();
+            self.chars.drain(self.cursor..end);
         }
     }
 
     pub fn left(&mut self) {
-        self.cursor = self.cursor.saturating_sub(1);
+        let prefix = self.text_range(0, self.cursor);
+        if let Some(cluster) = prefix.graphemes(true).next_back() {
+            self.cursor -= cluster.chars().count();
+        }
     }
 
     pub fn right(&mut self) {
-        if self.cursor < self.chars.len() {
-            self.cursor += 1;
-        }
+        self.cursor = self.next_boundary();
+    }
+
+    fn next_boundary(&self) -> usize {
+        let suffix = self.text_range(self.cursor, self.len());
+        self.cursor
+            + suffix
+                .graphemes(true)
+                .next()
+                .map_or(0, |cluster| cluster.chars().count())
     }
 
     pub fn home(&mut self) {
@@ -180,6 +191,21 @@ impl LineBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grapheme_motion_and_deletion() {
+        let mut b = LineBuffer::new();
+        b.set("Ae\u{301}👨‍💻界");
+        b.left();
+        b.backspace();
+        assert_eq!(b.text(), "Ae\u{301}界");
+        b.left();
+        assert_eq!(b.cursor(), 1);
+        b.delete();
+        assert_eq!(b.text(), "A界");
+        b.right();
+        assert!(b.at_end());
+    }
 
     #[test]
     fn insert_and_move() {

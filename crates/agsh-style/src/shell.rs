@@ -14,6 +14,13 @@ pub fn highlight_shell(line: &str, theme: &Theme, valid: &dyn Fn(&str) -> bool) 
     highlight_shell_inner(line, theme, valid, true, true)
 }
 
+/// Validate commands from an advisory index. Paths can be on a slow mount,
+/// so the interactive editor must not stat them while repainting.
+pub fn highlight_shell_cached(line: &str, theme: &Theme, valid: &dyn Fn(&str) -> bool) -> String {
+    let known_or_unchecked = |word: &str| word.contains('/') || valid(word);
+    highlight_shell_inner(line, theme, &known_or_unchecked, true, false)
+}
+
 /// Produce shell syntax coloring without command or filesystem resolution.
 ///
 /// This is meant for already-recorded command text, such as history rows, where
@@ -337,6 +344,13 @@ mod tests {
         assert!(out.contains(&t.paint(Role::ModeKeyword, "compact")));
         assert!(out.contains(&t.paint(Role::Command, "git")));
         assert!(!out.contains(&t.paint(Role::ModeKeyword, "echo")));
+    }
+
+    #[test]
+    fn editor_does_not_flag_unchecked_paths_as_invalid() {
+        let t = theme();
+        let out = highlight_shell_cached("./tool", &t, &|_| false);
+        assert!(out.contains(&t.paint(Role::Command, "./tool")));
     }
 
     #[test]

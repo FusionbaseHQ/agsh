@@ -8,6 +8,8 @@ cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --locked
 scripts/check-rosetta.sh
+echo "== development workflows =="
+python3 tests/workflows/run.py
 echo "== golden checks =="
 python3 tests/checks/run.py
 echo "== differential (vs ${REF:-bash}) =="

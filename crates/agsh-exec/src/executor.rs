@@ -1628,6 +1628,9 @@ impl Executor {
             )?;
             Ok(outcome)
         });
+        if top_level {
+            state.set_trace_maintenance(false);
+        }
         state.leave_exec();
         cleanup_new_proc_sub_temps(state, inherited_proc_sub_temps);
         let outcome = result?;
@@ -2154,6 +2157,23 @@ fn run_background_item(
     state: &ShellState,
 ) -> Result<CommandOutcome, ShellError> {
     let source = item_source(graph, item);
+    let (child, _) = launch_job_shell(&source, state, false)?;
+    let pid = child.id();
+    state.set_last_bg_pid(pid);
+    let (id, _pgid) = state.register_job(child, source);
+    let notice = if io::stderr().is_terminal() {
+        format!("[{id}] {pid}\n").into_bytes()
+    } else {
+        Vec::new()
+    };
+    Ok(CommandOutcome::captured(0, Vec::new(), notice))
+}
+
+fn launch_job_shell(
+    source: &str,
+    state: &ShellState,
+    foreground: bool,
+) -> Result<(Child, UnixStream), ShellError> {
     let snapshot = state.encode_background_snapshot()?;
     if snapshot.len() > BACKGROUND_SNAPSHOT_MAX_BYTES {
         return Err(ShellError::execution(format!(
@@ -2165,12 +2185,21 @@ fn run_background_item(
     handoff.set_write_timeout(Some(BACKGROUND_SNAPSHOT_TIMEOUT))?;
     let exe = std::env::current_exe()?;
     let mut command = Command::new(exe);
+    if state.is_private() {
+        command.arg("--private");
+    }
+    if state.controls_terminal() {
+        command.arg("--job-tty");
+        if foreground {
+            command.arg("--job-status");
+        }
+    }
     command
         .arg("--output")
         .arg("raw")
         .arg("--background-state-stdin")
         .arg("-c")
-        .arg(&source);
+        .arg(source);
     command.current_dir(state.cwd());
     state.configure_child_env(&mut command);
     command.process_group(0);
@@ -2197,24 +2226,19 @@ fn run_background_item(
     drop(command);
     let handoff_result = handoff_background_snapshot(&mut handoff, &snapshot);
     if let Err(error) = handoff_result {
-        if let Some(pgid) = rustix::process::Pid::from_raw(child.id() as i32) {
-            let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
-        }
-        terminate_child(&mut child);
+        terminate_job_shell(&mut child);
         return Err(ShellError::execution(format!(
             "background state handoff failed: {error}"
         )));
     }
-    drop(handoff);
-    let pid = child.id();
-    state.set_last_bg_pid(pid);
-    let (id, _pgid) = state.register_job(child, source);
-    let notice = if io::stderr().is_terminal() {
-        format!("[{id}] {pid}\n").into_bytes()
-    } else {
-        Vec::new()
-    };
-    Ok(CommandOutcome::captured(0, Vec::new(), notice))
+    Ok((child, handoff))
+}
+
+fn terminate_job_shell(child: &mut Child) {
+    if let Some(pgid) = rustix::process::Pid::from_raw(child.id() as i32) {
+        let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+    }
+    terminate_child(child);
 }
 
 fn stdio_for_capture_destination(destination: &CaptureDestination) -> io::Result<Stdio> {
@@ -2509,7 +2533,7 @@ fn run_pipeline_item_inner(
         let mut expansion_prefix =
             take_pre_invocation_substitution_stderr(state, options.output_mode.should_capture())?;
         if invocation.argv.is_empty() {
-            let stderr = apply_shell_assignments(&invocation.assignments, state);
+            let stderr = apply_shell_assignments(&invocation.assignments, state)?;
             // A redirection with no command still opens its input/output target
             // (`< missing` fails; `> file` creates/truncates it).
             let _redirected_stdin =
@@ -2547,19 +2571,32 @@ fn run_pipeline_item_inner(
     run_pipeline(graph, pipeline, state, options, stream_raw_to_parent)
 }
 
-fn apply_shell_assignments(assignments: &[Assignment], state: &mut ShellState) -> Vec<u8> {
+fn apply_shell_assignments(
+    assignments: &[Assignment],
+    state: &mut ShellState,
+) -> Result<Vec<u8>, ShellError> {
     let mut stderr = Vec::new();
     for assignment in assignments {
-        if let Some(message) = apply_assignment(state, assignment) {
+        if let Some(message) = apply_assignment(state, assignment)? {
             stderr.extend_from_slice(message.as_bytes());
         }
     }
-    stderr
+    Ok(stderr)
+}
+
+/// Prefix assignments on a function or builtin must still reach the caller's
+/// cleanup of temporary bindings, so an expansion error becomes a diagnostic.
+fn apply_prefix_assignment(state: &mut ShellState, assignment: &Assignment) -> Option<String> {
+    apply_assignment(state, assignment).unwrap_or_else(|error| Some(format!("agsh: {error}\n")))
 }
 
 /// Apply one assignment, handling array literals (`a=(x y z)`), element
-/// assignment (`a[i]=v`), append (`+=`), and plain scalars.
-fn apply_assignment(state: &mut ShellState, assignment: &Assignment) -> Option<String> {
+/// assignment (`a[i]=v`), append (`+=`), and plain scalars. An expansion error
+/// leaves the existing binding untouched.
+fn apply_assignment(
+    state: &mut ShellState,
+    assignment: &Assignment,
+) -> Result<Option<String>, ShellError> {
     let mut name = assignment.name.as_str();
     let append = name.ends_with('+');
     if append {
@@ -2570,7 +2607,7 @@ fn apply_assignment(state: &mut ShellState, assignment: &Assignment) -> Option<S
     let base_name = name.split('[').next().unwrap_or(name);
     if state.is_readonly(base_name) {
         state.set_command_substitution_status(1);
-        return Some(format!("agsh: {base_name}: readonly variable\n"));
+        return Ok(Some(format!("agsh: {base_name}: readonly variable\n")));
     }
 
     // Subscript element: `a[index]=value`.
@@ -2582,13 +2619,13 @@ fn apply_assignment(state: &mut ShellState, assignment: &Assignment) -> Option<S
                 // Associative key: literal string (negative arith handled below
                 // only for indexed arrays).
                 state.set_assoc_element(base, sub.to_string(), assignment.value.clone(), append);
-                return None;
+                return Ok(None);
             }
             let raw = eval_arithmetic(sub, state).unwrap_or(0);
             let len = state.array(base).map(<[String]>::len).unwrap_or(0) as i64;
             let index = if raw < 0 { (len + raw).max(0) } else { raw } as usize;
             state.set_array_element(base, index, assignment.value.clone(), append);
-            return None;
+            return Ok(None);
         }
     }
 
@@ -2601,13 +2638,13 @@ fn apply_assignment(state: &mut ShellState, assignment: &Assignment) -> Option<S
         .unwrap_or("");
     if raw.starts_with('(') && raw.ends_with(')') && assignment.value.starts_with('(') {
         let inner = &raw[1..raw.len() - 1];
-        let elements = expand_array_elements(inner, state);
+        let elements = expand_array_elements(inner, state)?;
         if state.is_assoc(name) {
             state.set_assoc(name, assoc_pairs_from_elements(&elements), append);
         } else {
             state.set_array(name, elements, append);
         }
-        return None;
+        return Ok(None);
     }
 
     // Scalar (with optional append).
@@ -2625,7 +2662,7 @@ fn apply_assignment(state: &mut ShellState, assignment: &Assignment) -> Option<S
             Ok(value) => value.to_string(),
             Err(error) => {
                 state.set_command_substitution_status(1);
-                return Some(format!("agsh: {name}: {error}\n"));
+                return Ok(Some(format!("agsh: {name}: {error}\n")));
             }
         }
     } else if append {
@@ -2642,7 +2679,7 @@ fn apply_assignment(state: &mut ShellState, assignment: &Assignment) -> Option<S
     } else {
         state.try_set_var(name, value);
     }
-    None
+    Ok(None)
 }
 
 /// Expand the inner text of an array literal into elements, applying full
@@ -2769,10 +2806,11 @@ fn assoc_pairs_from_elements(elements: &[String]) -> Vec<(String, String)> {
     }
 }
 
-fn expand_array_elements(inner: &str, state: &mut ShellState) -> Vec<String> {
+fn expand_array_elements(inner: &str, state: &mut ShellState) -> Result<Vec<String>, ShellError> {
     let Ok(tokens) = agsh_core::lexer::lex(inner) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
+    let mut glob_budget = GlobBudget::default();
     let mut elements = Vec::new();
     for token in tokens {
         let segments = if token.segments.is_empty() {
@@ -2780,11 +2818,14 @@ fn expand_array_elements(inner: &str, state: &mut ShellState) -> Vec<String> {
         } else {
             token.segments.clone()
         };
-        if let Ok(fields) = expand_word_segments_to_argv_fields(&segments, state) {
-            elements.extend(fields);
-        }
+        elements.extend(expand_word_segments_to_argv_fields_with_pathname_glob(
+            &segments,
+            state,
+            true,
+            &mut glob_budget,
+        )?);
     }
-    elements
+    Ok(elements)
 }
 
 fn run_invocation(
@@ -4589,7 +4630,7 @@ fn run_function_invocation(
             prefix_failed = true;
             continue;
         }
-        if let Some(message) = apply_assignment(state, assignment) {
+        if let Some(message) = apply_prefix_assignment(state, assignment) {
             prefix_stderr.extend_from_slice(message.as_bytes());
             prefix_failed = true;
         } else {
@@ -5039,7 +5080,7 @@ fn run_shell_builtin_with_effective_stdin(
     let mut assignment_stderr = Vec::new();
     let mut assignment_failed = false;
     for assignment in &invocation.assignments {
-        if let Some(message) = apply_assignment(state, assignment) {
+        if let Some(message) = apply_prefix_assignment(state, assignment) {
             assignment_stderr.extend_from_slice(message.as_bytes());
             assignment_failed = true;
         } else {
@@ -5175,6 +5216,8 @@ fn install_confine_shims_in(
     state.export_var("SHELL", shell_text.to_string());
     Ok(dir)
 }
+
+mod shim_retention;
 
 const SHIM_GENERATION_ATTEMPTS: usize = 128;
 const SHIM_DIRECTORY_MODE: u32 = 0o700;
@@ -5350,7 +5393,9 @@ fn build_shim_generation(
     kind: &str,
     definitions: &[(&str, &str)],
 ) -> io::Result<PathBuf> {
-    let directory = create_private_shim_directory(temp_base, kind)?;
+    let base = validate_shim_temp_parent(temp_base)?;
+    let stamped_kind = shim_retention::generation_kind(&base, kind);
+    let directory = create_private_shim_directory(&base, &stamped_kind)?;
     let result = definitions
         .iter()
         .try_for_each(|(name, content)| create_executable_shim(&directory, name, content));
@@ -5982,7 +6027,7 @@ fn run_exec_invocation(
         1
     };
     if invocation.argv.get(command_index).is_none() {
-        let stderr = apply_shell_assignments(&invocation.assignments, state);
+        let stderr = apply_shell_assignments(&invocation.assignments, state)?;
         return Ok(CommandOutcome::captured(
             state.last_command_substitution_status(),
             Vec::new(),
@@ -6709,22 +6754,12 @@ fn function_definition_depth(line: &str) -> Result<Option<usize>, ShellError> {
 }
 
 fn function_definition_open_index(tokens: &[agsh_core::lexer::Token]) -> Option<usize> {
-    for index in 0..tokens.len() {
-        if tokens[index].text != "{" || tokens[index].quote != QuoteKind::None {
-            continue;
-        }
-        if index == 1 && tokens[0].text.ends_with("()") && tokens[0].quote == QuoteKind::None {
-            return Some(index);
-        }
-        if index == 2
-            && tokens[0].text == "function"
-            && tokens[0].quote == QuoteKind::None
-            && tokens[1].quote == QuoteKind::None
-        {
-            return Some(index);
-        }
-    }
-    None
+    // Only the two supported header lengths can open a body.
+    (1..=2).find(|&index| {
+        tokens
+            .get(..=index)
+            .is_some_and(agsh_core::parser::starts_function_body)
+    })
 }
 
 fn if_block_depth_for_line(line: &str) -> Result<Option<usize>, ShellError> {
@@ -8595,7 +8630,9 @@ fn run_external(
         &invocation.redirections,
         &mut redirection_context,
     )?;
-    configure_cancellable_shell_stage_child(&mut command);
+    if !state.terminal_worker {
+        configure_cancellable_shell_stage_child(&mut command);
+    }
     // The command owns all writer duplicates now. Dropping the parent's routing
     // copies is required for the capture readers to observe EOF after child exit.
     drop(ordered_sinks.take());
@@ -8955,6 +8992,24 @@ fn run_external(
         }
         Ok(outcome)
     } else {
+        if state.controls_terminal() && !cancellable_shell_stage() {
+            command.process_group(0);
+            let mut child = spawn_external_command(&mut command, spawn_path)?;
+            // A stopped reader may leave a large here-document blocked.
+            // Keep the writer independent of the terminal wait.
+            if let (Some(input), Some(mut stdin)) = (stdin_data, child.stdin.take()) {
+                let input = input.to_vec();
+                if let Err(error) = std::thread::Builder::new().spawn(move || {
+                    let _ = stdin.write_all(&input);
+                }) {
+                    terminate_child(&mut child);
+                    return Err(error.into());
+                }
+            }
+            let (code, _) =
+                state.foreground_children(vec![child], invocation.argv.join(" "), None)?;
+            return Ok(CommandOutcome::captured(code, Vec::new(), Vec::new()));
+        }
         let mut child = spawn_external_command(&mut command, spawn_path)?;
         if stdin_is_piped {
             if let (Some(input), Some(mut stdin)) = (stdin_data, child.stdin.take()) {
@@ -8983,6 +9038,52 @@ fn run_pipeline(
     stream_raw_to_parent: bool,
 ) -> Result<CommandOutcome, ShellError> {
     validate_pipeline_redirection_descriptors(pipeline)?;
+
+    // Worker threads cannot be suspended independently of the prompt. Run a
+    // mixed pipeline in a single foreground process group, preserving the
+    // parent's native last-stage semantics for read, loops and functions.
+    if state.controls_terminal()
+        && state.is_top_level_execution()
+        && stream_raw_to_parent
+        && !options.output_mode.should_capture()
+        && inherited_capture_routing().is_default()
+        && pipeline.commands.len() > 1
+        && pipeline.commands.iter().all(|c| {
+            !c.redirections
+                .iter()
+                .any(|r| r.mode == RedirectionMode::HereDoc)
+        })
+        && !command_invocation_accepts_streaming_stdin(pipeline.commands.last().unwrap(), state)
+        && pipeline
+            .commands
+            .iter()
+            .any(|c| command_invocation_accepts_streaming_stdin(c, state))
+    {
+        if let (Some(first), Some(last)) = (
+            pipeline.commands[0].span,
+            pipeline.commands.last().unwrap().span,
+        ) {
+            if let Some(source) = graph.source.get(first.start..last.end) {
+                let (mut child, socket) = launch_job_shell(source, state, true)?;
+                let statuses = match state.serve_pipeline(socket) {
+                    Ok(statuses) => statuses,
+                    Err(error) => {
+                        terminate_job_shell(&mut child);
+                        return Err(error.into());
+                    }
+                };
+                let (code, mut codes) =
+                    state.foreground_children(vec![child], source.to_owned(), Some(statuses))?;
+                if codes.len() != pipeline.commands.len() {
+                    codes = vec![code];
+                }
+                record_pipestatus(state, &codes);
+                let mut outcome = CommandOutcome::captured(code, Vec::new(), Vec::new());
+                apply_pipeline_negation(&mut outcome, pipeline.negated);
+                return Ok(outcome);
+            }
+        }
+    }
 
     if let Some(outcome) =
         try_run_streaming_mixed_shell_stage_pipeline(graph, pipeline, state, options)?
@@ -9411,7 +9512,7 @@ fn run_pipeline_command_invocation(
 
     let invocation = expand_invocation(invocation, state)?;
     if invocation.argv.is_empty() {
-        let stderr = apply_shell_assignments(&invocation.assignments, state);
+        let stderr = apply_shell_assignments(&invocation.assignments, state)?;
         let _redirected_stdin =
             redirected_stdin_from_expanded_redirections(&invocation.redirections)?;
         let mut outcome =
@@ -9981,6 +10082,7 @@ fn spawn_resolved_external_stage(
     stdin: ExternalStageStdin,
     inherit_stdout: bool,
     inherit_stderr: bool,
+    group: Option<i32>,
 ) -> Result<(Child, StreamingOutputReaders), ShellError> {
     let mut command = external_command(&resolved.path, &resolved.invocation.argv[1..])?;
     command.current_dir(state.cwd());
@@ -9997,6 +10099,9 @@ fn spawn_resolved_external_stage(
         inherit_stdout,
         inherit_stderr,
     )?;
+    if let Some(pgid) = group {
+        command.process_group(pgid);
+    }
     let child = spawn_external_command(&mut command, &resolved.path)?;
     Ok((child, output_readers))
 }
@@ -10094,8 +10199,16 @@ fn capture_destination_from_streaming_target(
         StreamingOutputTarget::File(file) => {
             Ok(CaptureDestination::File(Arc::new(file.try_clone()?)))
         }
-        StreamingOutputTarget::Inherit(InheritedOutput::Stdout) => Ok(CaptureDestination::Stdout),
-        StreamingOutputTarget::Inherit(InheritedOutput::Stderr) => Ok(CaptureDestination::Stderr),
+        // A live stage must write inherited descriptors too. Logical Stdout
+        // and Stderr leave builtin bytes in its outcome, which the pipeline
+        // discards after collecting the exit status.
+        StreamingOutputTarget::Inherit(stream) => {
+            let fd = match stream {
+                InheritedOutput::Stdout => io::stdout().as_fd().try_clone_to_owned()?,
+                InheritedOutput::Stderr => io::stderr().as_fd().try_clone_to_owned()?,
+            };
+            Ok(CaptureDestination::File(Arc::new(File::from(fd))))
+        }
         StreamingOutputTarget::Null => Ok(CaptureDestination::Discard),
         StreamingOutputTarget::Pipe { kind, writer } => Ok(CaptureDestination::Pipe {
             kind: *kind,
@@ -10357,6 +10470,8 @@ fn run_streaming_external_pipeline(
             stdin,
             inherit_raw_output && index == last_index,
             inherit_raw_output,
+            (inherit_raw_output && state.controls_terminal())
+                .then(|| children.first().map_or(0, |child| child.id() as i32)),
         ) {
             Ok(child) => child,
             Err(error) => {
@@ -10407,6 +10522,16 @@ fn run_streaming_external_pipeline(
 
     drop(previous_stdout);
 
+    if inherit_raw_output && state.controls_terminal() {
+        let label = commands
+            .iter()
+            .map(|stage| stage.invocation.argv.join(" "))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let (code, statuses) = state.foreground_children(children, label, None)?;
+        record_pipestatus(state, &statuses);
+        return Ok(CommandOutcome::captured(code, Vec::new(), Vec::new()));
+    }
     let mut last_exit_code = 0;
     let mut exit_codes = Vec::with_capacity(children.len());
     for (index, child) in children.iter_mut().enumerate() {
@@ -10452,7 +10577,7 @@ fn run_streaming_external_pipeline(
 
 fn run_live_streaming_mixed_shell_stage_pipeline(
     stages: &[ResolvedStreamingStage],
-    state: &ShellState,
+    state: &mut ShellState,
     options: &ExecutionOptions,
 ) -> Result<CommandOutcome, ShellError> {
     let bounded_capture = options.output_mode.should_capture()
@@ -10578,15 +10703,16 @@ fn run_live_streaming_mixed_shell_stage_pipeline(
         return Err(error);
     }
 
+    record_pipestatus(state, &exit_codes);
     materialized.finish(pipeline_exit_code(&exit_codes, state.pipefail()))
 }
 
 fn run_streaming_mixed_shell_stage_pipeline(
     stages: &[ResolvedStreamingStage],
-    state: &ShellState,
+    state: &mut ShellState,
     options: &ExecutionOptions,
 ) -> Result<CommandOutcome, ShellError> {
-    if !inherited_capture_routing().is_default() {
+    if state.terminal_worker || !inherited_capture_routing().is_default() {
         return run_live_streaming_mixed_shell_stage_pipeline(stages, state, options);
     }
     let last_index = stages.len().saturating_sub(1);
@@ -10626,7 +10752,8 @@ fn run_streaming_mixed_shell_stage_pipeline(
                 };
 
                 let (child, output_readers) =
-                    match spawn_resolved_external_stage(resolved, state, stdin, false, false) {
+                    match spawn_resolved_external_stage(resolved, state, stdin, false, false, None)
+                    {
                         Ok(child) => child,
                         Err(error) => {
                             terminate_running_streaming_stages(&mut running_stages, state);
@@ -10789,6 +10916,7 @@ fn run_streaming_mixed_shell_stage_pipeline(
     }
 
     let exit_code = pipeline_exit_code(&exit_codes, state.pipefail());
+    record_pipestatus(state, &exit_codes);
     let mut outcome = CommandOutcome::captured_with_exact(
         exit_code,
         stdout.preview,
@@ -10860,10 +10988,10 @@ fn run_streaming_external_shell_stage_pipeline(
     prefix: &[ResolvedExternalInvocation],
     shell_stages: &[CommandInvocation],
     suffix: &[ResolvedExternalInvocation],
-    state: &ShellState,
+    state: &mut ShellState,
     options: &ExecutionOptions,
 ) -> Result<CommandOutcome, ShellError> {
-    if !inherited_capture_routing().is_default() {
+    if state.terminal_worker || !inherited_capture_routing().is_default() {
         let stages = prefix
             .iter()
             .cloned()
@@ -11023,6 +11151,7 @@ fn run_streaming_external_shell_stage_pipeline(
     }
 
     let exit_code = pipeline_exit_code(&exit_codes, state.pipefail());
+    record_pipestatus(state, &exit_codes);
     let mut outcome = CommandOutcome::captured_with_exact(
         exit_code,
         stdout.preview,
@@ -11212,7 +11341,7 @@ fn spawn_external_prefix_for_shell_stage(
         };
 
         let (child, output_readers) =
-            match spawn_resolved_external_stage(resolved, state, stdin, false, false) {
+            match spawn_resolved_external_stage(resolved, state, stdin, false, false, None) {
                 Ok(child) => child,
                 Err(error) => {
                     terminate_children(&mut children);
@@ -11294,7 +11423,7 @@ fn spawn_external_suffix_from_shell_stage(
         };
 
         let (child, output_readers) =
-            match spawn_resolved_external_stage(resolved, state, stdin, false, false) {
+            match spawn_resolved_external_stage(resolved, state, stdin, false, false, None) {
                 Ok(child) => child,
                 Err(error) => {
                     terminate_children(&mut children);
@@ -11507,7 +11636,7 @@ fn run_streaming_external_prefix_to_final_read(
         };
 
         let (child, output_readers) =
-            match spawn_resolved_external_stage(resolved, state, stdin, false, false) {
+            match spawn_resolved_external_stage(resolved, state, stdin, false, false, None) {
                 Ok(child) => child,
                 Err(error) => {
                     terminate_children(&mut children);
@@ -11685,7 +11814,7 @@ fn run_streaming_external_prefix_to_final_shell_command(
         };
 
         let (child, output_readers) =
-            match spawn_resolved_external_stage(resolved, state, stdin, false, false) {
+            match spawn_resolved_external_stage(resolved, state, stdin, false, false, None) {
                 Ok(child) => child,
                 Err(error) => {
                     terminate_children(&mut children);
@@ -12000,6 +12129,7 @@ fn expand_invocation(
     // matching file in cwd (e.g. AGENTS.md for `A*`) cannot hijack the
     // pattern. Parameters, quotes, and word-splitting expand as usual.
     let pathname_glob = invocation.argv.first().map(String::as_str) != Some("agenv");
+    let mut glob_budget = GlobBudget::default();
     let mut argv = Vec::new();
     for (index, arg) in invocation.argv.iter().enumerate() {
         // Input process substitution `<(cmd)` -> a temp-file path.
@@ -12019,6 +12149,7 @@ fn expand_invocation(
                 &segments,
                 state,
                 pathname_glob,
+                &mut glob_budget,
             )?);
         }
     }
@@ -12044,13 +12175,19 @@ fn expand_word_segments_to_argv_fields(
     segments: &[WordSegment],
     state: &mut ShellState,
 ) -> Result<Vec<String>, ShellError> {
-    expand_word_segments_to_argv_fields_with_pathname_glob(segments, state, true)
+    expand_word_segments_to_argv_fields_with_pathname_glob(
+        segments,
+        state,
+        true,
+        &mut GlobBudget::default(),
+    )
 }
 
 fn expand_word_segments_to_argv_fields_with_pathname_glob(
     segments: &[WordSegment],
     state: &mut ShellState,
     pathname_glob: bool,
+    budget: &mut GlobBudget,
 ) -> Result<Vec<String>, ShellError> {
     let expanded_fields = expand_argument_fields(segments, state)?;
     let brace_expanded = if has_unquoted_brace(segments) {
@@ -12080,7 +12217,7 @@ fn expand_word_segments_to_argv_fields_with_pathname_glob(
                 dotglob: state.shopt("dotglob"),
                 nocaseglob: state.shopt("nocaseglob"),
             };
-            let matches = expand_glob(&field.text, &field.glob_mask, state.cwd(), opts);
+            let matches = expand_glob(&field.text, &field.glob_mask, state.cwd(), opts, budget)?;
             if matches.is_empty() {
                 // nullglob: a non-matching pattern expands to nothing (else the
                 // literal pattern is kept, as in bash default).
@@ -12826,7 +12963,7 @@ fn expand_substitution_fragments(
         if chars[i] == '$' {
             push_fragment(
                 &mut fragments,
-                ExpansionFragment::expanded(std::process::id().to_string(), split_expansions),
+                ExpansionFragment::expanded(state.shell_pid().to_string(), split_expansions),
             );
             i += 1;
             continue;
@@ -16419,11 +16556,66 @@ struct GlobOpts {
     nocaseglob: bool,
 }
 
-fn expand_glob(pattern: &str, glob_mask: &[bool], cwd: &Path, opts: GlobOpts) -> Vec<String> {
+const MAX_GLOB_DEPTH: usize = 64;
+const MAX_GLOB_VISITS: usize = 5_000_000;
+const MAX_GLOB_MATCHES: usize = 1_000_000;
+const MAX_GLOB_BYTES: usize = 128 * 1024 * 1024;
+
+/// Shared by all recursive `**` patterns in one invocation. Other patterns
+/// have a fixed depth and stay unlimited. A limit is an expansion error, never
+/// a partially expanded argv or a literal/nullglob fallback.
+#[derive(Default)]
+struct GlobBudget {
+    recursive: bool,
+    visits: usize,
+    matches: usize,
+    bytes: usize,
+}
+
+impl GlobBudget {
+    fn visit(&mut self, depth: usize) -> Result<(), ShellError> {
+        if !self.recursive {
+            return Ok(());
+        }
+        self.visits += 1;
+        if depth > MAX_GLOB_DEPTH || self.visits > MAX_GLOB_VISITS {
+            return Err(ShellError::execution("glob traversal limit exceeded"));
+        }
+        Ok(())
+    }
+
+    fn emit(&mut self, path: &Path, output: &mut Vec<String>) -> Result<(), ShellError> {
+        if path.as_os_str().is_empty() {
+            return Ok(());
+        }
+        let text = path.to_string_lossy();
+        if self.recursive {
+            self.matches += 1;
+            self.bytes += text.len() + 1;
+            if self.matches > MAX_GLOB_MATCHES || self.bytes > MAX_GLOB_BYTES {
+                return Err(ShellError::execution("glob result limit exceeded"));
+            }
+        }
+        output.push(text.into_owned());
+        Ok(())
+    }
+}
+
+fn expand_glob(
+    pattern: &str,
+    glob_mask: &[bool],
+    cwd: &Path,
+    opts: GlobOpts,
+    budget: &mut GlobBudget,
+) -> Result<Vec<String>, ShellError> {
     let mut matches = Vec::new();
     let is_absolute = pattern.starts_with('/');
     let directory_only = pattern.ends_with('/');
     let parts = split_glob_parts(pattern, glob_mask);
+    budget.recursive = opts.globstar
+        && parts
+            .iter()
+            .any(|part| part.text == "**" && part.has_active_glob());
     let real_base = if is_absolute {
         PathBuf::from("/")
     } else {
@@ -16435,7 +16627,15 @@ fn expand_glob(pattern: &str, glob_mask: &[bool], cwd: &Path, opts: GlobOpts) ->
         PathBuf::new()
     };
 
-    expand_glob_parts(&real_base, &display_base, &parts, &mut matches, opts);
+    expand_glob_parts(
+        &real_base,
+        &display_base,
+        &parts,
+        &mut matches,
+        opts,
+        budget,
+        0,
+    )?;
     if directory_only {
         matches.retain(|matched| {
             let path = Path::new(matched);
@@ -16453,33 +16653,7 @@ fn expand_glob(pattern: &str, glob_mask: &[bool], cwd: &Path, opts: GlobOpts) ->
         }
     }
     matches.sort();
-    matches
-}
-
-/// Recursively emit every file and directory under `real_base` (for a trailing
-/// `**` globstar component). Hidden entries are skipped unless `dotglob`.
-fn glob_recurse_all(
-    real_base: &Path,
-    display_base: &Path,
-    matches: &mut Vec<String>,
-    dotglob: bool,
-) {
-    let Ok(entries) = std::fs::read_dir(real_base) else {
-        return;
-    };
-    let mut entries: Vec<_> = entries.flatten().collect();
-    entries.sort_by_key(std::fs::DirEntry::file_name);
-    for entry in entries {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') && !dotglob {
-            continue;
-        }
-        let display = display_base.join(&name);
-        matches.push(display.display().to_string());
-        if entry.path().is_dir() {
-            glob_recurse_all(&entry.path(), &display, matches, dotglob);
-        }
-    }
+    Ok(matches)
 }
 
 fn split_glob_parts(pattern: &str, glob_mask: &[bool]) -> Vec<GlobPart> {
@@ -16509,71 +16683,25 @@ fn expand_glob_parts(
     parts: &[GlobPart],
     matches: &mut Vec<String>,
     opts: GlobOpts,
-) {
+    budget: &mut GlobBudget,
+    depth: usize,
+) -> Result<(), ShellError> {
+    budget.visit(depth)?;
     let Some((part, rest)) = parts.split_first() else {
-        let display = display_base.display().to_string();
-        if !display.is_empty() {
-            matches.push(display);
-        }
-        return;
+        return budget.emit(display_base, matches);
     };
-
     if part.text.is_empty() {
-        expand_glob_parts(real_base, display_base, rest, matches, opts);
-        return;
+        return expand_glob_parts(
+            real_base,
+            display_base,
+            rest,
+            matches,
+            opts,
+            budget,
+            depth + 1,
+        );
     }
-
-    // Globstar `**`: matches zero or more path segments (shopt globstar).
-    if opts.globstar && part.text == "**" && part.has_active_glob() {
-        if rest.is_empty() {
-            // `**` at the end: every file and dir recursively, plus the base.
-            let display = display_base.display().to_string();
-            if !display.is_empty() {
-                matches.push(display);
-            }
-            glob_recurse_all(real_base, display_base, matches, opts.dotglob);
-        } else {
-            // Zero segments: match the rest here.
-            expand_glob_parts(real_base, display_base, rest, matches, opts);
-            // One or more segments: descend into each subdirectory, keeping `**`.
-            if let Ok(entries) = std::fs::read_dir(real_base) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if (name.starts_with('.') && !opts.dotglob) || !entry.path().is_dir() {
-                        continue;
-                    }
-                    expand_glob_parts(
-                        &entry.path(),
-                        &display_base.join(&name),
-                        parts,
-                        matches,
-                        opts,
-                    );
-                }
-            }
-        }
-        return;
-    }
-
-    if part.has_active_glob() {
-        let Ok(entries) = std::fs::read_dir(real_base) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if glob_component_matches(part, &name, opts) {
-                expand_glob_parts(
-                    &entry.path(),
-                    &display_base.join(&name),
-                    rest,
-                    matches,
-                    opts,
-                );
-            }
-        }
-    } else {
-        // A literal path component in a glob pattern must actually exist for the
-        // overall pattern to match; otherwise the whole pattern stays literal.
+    if !part.has_active_glob() {
         let candidate = real_base.join(&part.text);
         if candidate.symlink_metadata().is_ok() {
             expand_glob_parts(
@@ -16582,9 +16710,66 @@ fn expand_glob_parts(
                 rest,
                 matches,
                 opts,
-            );
+                budget,
+                depth + 1,
+            )?;
+        }
+        return Ok(());
+    }
+
+    let recursive = opts.globstar && part.text == "**";
+    if recursive {
+        // Zero components also emits the current directory for a terminal **.
+        expand_glob_parts(
+            real_base,
+            display_base,
+            rest,
+            matches,
+            opts,
+            budget,
+            depth + 1,
+        )?;
+    }
+    let Ok(entries) = std::fs::read_dir(real_base) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        budget.visit(depth)?;
+        let name = entry.file_name();
+        let text = name.to_string_lossy();
+        if recursive {
+            if text.starts_with('.') && !opts.dotglob {
+                continue;
+            }
+            // DirEntry::file_type does not follow symlink loops. A symlink
+            // itself is still a valid result for a trailing **.
+            let display = display_base.join(&name);
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                expand_glob_parts(
+                    &entry.path(),
+                    &display,
+                    parts,
+                    matches,
+                    opts,
+                    budget,
+                    depth + 1,
+                )?;
+            } else if rest.is_empty() {
+                budget.emit(&display, matches)?;
+            }
+        } else if glob_component_matches(part, &text, opts) {
+            expand_glob_parts(
+                &entry.path(),
+                &display_base.join(&name),
+                rest,
+                matches,
+                opts,
+                budget,
+                depth + 1,
+            )?;
         }
     }
+    Ok(())
 }
 
 /// Whether `pattern` contains an extended-glob group opener (`?(`/`*(`/etc.).
@@ -16999,6 +17184,28 @@ mod tests {
         assert_eq!(state.lookup("PATH"), Some("/original/path"));
         assert_eq!(state.lookup("SHELL"), Some("/original/shell"));
         assert!(std::fs::read_dir(&base).unwrap().next().is_none());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn stale_shims_require_a_proven_boot_change() {
+        let base = private_test_directory("shims-after-boot");
+        let current = "a".repeat(16);
+        let prior = "b".repeat(16);
+        let build = |stamp: &str| {
+            let path =
+                create_private_shim_directory(&base, &format!("intercept-v2-{stamp}")).unwrap();
+            create_executable_shim(&path, "sh", "#!/bin/sh\n").unwrap();
+            path
+        };
+        let old = build(&prior);
+        let active = build(&current);
+        let changed = build(&prior);
+        std::os::unix::fs::symlink(active.join("sh"), changed.join("bash")).unwrap();
+        let legacy = create_private_shim_directory(&base, "intercept").unwrap();
+        shim_retention::prune(&base, "intercept", &current);
+        assert!(active.join("sh").is_file() && legacy.is_dir() && changed.join("sh").exists());
+        assert!(!old.exists());
         std::fs::remove_dir_all(base).unwrap();
     }
 
@@ -21169,6 +21376,16 @@ mod tests {
     }
 
     #[test]
+    fn sourced_function_headers_match_the_parser() {
+        for header in ["f () {", "f() {", "function f {"] {
+            let lines = source_logical_lines(&format!("{header}\n echo ok\n}}\nf\n")).unwrap();
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            parse_line(&lines[0]).unwrap();
+        }
+        assert_eq!(function_definition_depth("echo '()' {").unwrap(), None);
+    }
+
+    #[test]
     fn source_supports_multiline_function_definitions() {
         let temp = unique_temp_dir("source-multiline-function");
         std::fs::write(
@@ -23938,6 +24155,80 @@ mod tests {
             )
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&outcome.stdout), "10\n");
+    }
+
+    #[test]
+    fn recursive_globs_skip_symlink_cycles_and_fail_before_dispatch() {
+        let temp = unique_temp_dir("glob-limits");
+        let mut state = ShellState::from_current_process();
+        state.set_cwd(temp.clone());
+        std::fs::create_dir(temp.join("sub")).unwrap();
+        std::fs::write(temp.join("sub/x.txt"), "").unwrap();
+        std::os::unix::fs::symlink(&temp, temp.join("sub/loop")).unwrap();
+        let mut exec = Executor::new();
+        let result = exec
+            .run_graph(
+                &parse_line("shopt -s globstar; echo **/*.txt").unwrap(),
+                &mut state,
+                &ExecutionOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(result.stdout, b"sub/x.txt\n");
+        let mut deep = temp.clone();
+        for _ in 0..=MAX_GLOB_DEPTH {
+            deep.push("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let result = exec.run_graph(
+            &parse_line("echo ** >partial").unwrap(),
+            &mut state,
+            &ExecutionOptions::default(),
+        );
+        assert!(result.is_err() || result.unwrap().exit_code != 0);
+        assert!(!temp.join("partial").exists());
+
+        // An array must never silently receive a truncated or empty list.
+        state.set_array("kept", vec!["before".into()], false);
+        for source in ["kept=(**)", "kept+=(**)"] {
+            let error = exec
+                .run_graph(
+                    &parse_line(source).unwrap(),
+                    &mut state,
+                    &ExecutionOptions::default(),
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("glob traversal limit"));
+            assert_eq!(state.array("kept").unwrap(), ["before"]);
+        }
+        let outcome = exec
+            .run_graph(
+                &parse_line("tmp=(**) eval 'echo ran'").unwrap(),
+                &mut state,
+                &ExecutionOptions::default(),
+            )
+            .unwrap();
+        assert_eq!((outcome.exit_code, outcome.stdout.len()), (1, 0));
+        assert!(state.array("tmp").is_none());
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn only_recursive_globs_are_limited() {
+        let path = Path::new("match");
+        let mut budget = GlobBudget {
+            visits: MAX_GLOB_VISITS,
+            matches: MAX_GLOB_MATCHES,
+            bytes: MAX_GLOB_BYTES,
+            ..GlobBudget::default()
+        };
+        let mut output = Vec::new();
+        budget.visit(MAX_GLOB_DEPTH + 1).unwrap();
+        budget.emit(path, &mut output).unwrap();
+        assert_eq!(output, ["match"]);
+        budget.recursive = true;
+        assert!(budget.visit(0).is_err());
+        assert!(budget.emit(path, &mut output).is_err());
+        assert_eq!(output.len(), 1);
     }
 
     #[test]

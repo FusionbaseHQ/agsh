@@ -27,8 +27,15 @@ pub const BACKGROUND_SNAPSHOT_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub const BACKGROUND_SNAPSHOT_READY: u8 = 0xa7;
 const MAX_READ_LINE_BYTES: usize = 1024 * 1024;
 
-/// Cache of PATH executable names, keyed by the `$PATH` value it was built from.
-type CommandNameCache = Arc<Mutex<Option<(String, std::collections::HashSet<String>)>>>;
+/// Advisory only. Real execution always checks the resolver.
+#[derive(Debug)]
+struct CommandNames {
+    path: String,
+    cwd: PathBuf,
+    updated: Instant,
+    names: Arc<Vec<String>>,
+}
+type CommandNameCache = Arc<Mutex<Option<CommandNames>>>;
 
 /// An activated project `.env`: its directory and one complete snapshot for
 /// each unique binding it touched, so leaving restores values and attributes.
@@ -220,6 +227,9 @@ impl TraceSpoolIncompleteMarker {
 #[derive(Debug)]
 struct TraceCaptureBudget {
     enabled: bool,
+    // Shared with pipeline stages. Inspecting storage must not itself write
+    // a trace or trigger age, count or byte pruning, even under --output.
+    maintenance: AtomicBool,
     remaining: AtomicU64,
 }
 
@@ -227,6 +237,7 @@ impl TraceCaptureBudget {
     fn new(options: RawStorageOptions) -> Self {
         Self {
             enabled: options.enabled,
+            maintenance: AtomicBool::new(false),
             remaining: AtomicU64::new(options.max_bytes),
         }
     }
@@ -351,6 +362,10 @@ const MAX_BACKGROUND_SNAPSHOT_VALUE_DEPTH: usize = 64;
 #[serde(deny_unknown_fields)]
 struct BackgroundSnapshot {
     version: u8,
+    #[serde(default)]
+    shell_pid: Option<u32>,
+    #[serde(default)]
+    last_bg_pid: Option<u32>,
     arg0: String,
     vars: BTreeMap<String, String>,
     exported_vars: Vec<String>,
@@ -917,18 +932,10 @@ pub enum JobState {
     Done(i32),
 }
 
-/// A background job: a process group with the child handle(s) used to wait on
-/// it. Backgrounded commands run as a child `agsh -c` process which is the
-/// group leader (so its pgid equals its pid).
-#[derive(Debug)]
-pub struct Job {
-    pub id: usize,
-    pub pgid: i32,
-    pub command: String,
-    pub state: JobState,
-    pub child: Child,
-    pub reported_done: bool,
-}
+mod jobs;
+mod pipeline;
+mod retention;
+pub use jobs::Job;
 
 #[derive(Debug, Default)]
 pub struct JobTable {
@@ -942,17 +949,16 @@ const MAX_RETAINED_JOB_STATUSES: usize = 1024;
 
 impl JobTable {
     fn register(&mut self, child: Child, command: String) -> usize {
-        self.next_id += 1;
-        let id = self.next_id;
-        let pgid = child.id() as i32;
-        self.jobs.push(Job {
-            id,
-            pgid,
-            command,
-            state: JobState::Running,
-            child,
-            reported_done: false,
-        });
+        self.insert(Job::new(vec![child], command, false))
+    }
+
+    fn insert(&mut self, mut job: Job) -> usize {
+        if job.id == 0 {
+            self.next_id += 1;
+            job.id = self.next_id;
+        }
+        let id = job.id;
+        self.jobs.push(job);
         self.previous = self.current;
         self.current = Some(id);
         id
@@ -963,23 +969,14 @@ impl JobTable {
     }
 
     fn refresh_markers(&mut self) {
-        if !self
-            .current
-            .is_some_and(|id| self.jobs.iter().any(|job| job.id == id))
-        {
-            self.current = self.jobs.last().map(|job| job.id);
-        }
-        if !self
-            .previous
-            .is_some_and(|id| Some(id) != self.current && self.jobs.iter().any(|job| job.id == id))
-        {
-            self.previous = self
-                .jobs
-                .iter()
-                .rev()
-                .map(|job| job.id)
-                .find(|id| Some(*id) != self.current);
-        }
+        let mut live = self
+            .jobs
+            .iter()
+            .rev()
+            .filter(|job| !matches!(job.state, JobState::Done(_)))
+            .map(|job| job.id);
+        self.current = live.next().or_else(|| self.jobs.last().map(|job| job.id));
+        self.previous = live.next();
     }
 
     fn resolve_spec(&self, spec: &str) -> Option<usize> {
@@ -1158,6 +1155,7 @@ pub struct ShellState {
     abbreviations: BTreeMap<String, String>,
     functions: BTreeMap<String, ShellFunction>,
     history: Arc<Mutex<HistoryStore>>,
+    private: bool,
     /// When the history store is not file-backed (non-interactive shells),
     /// read-only history consumers may additionally read the persistent
     /// history file. Unit tests disable this to stay hermetic.
@@ -1200,6 +1198,9 @@ pub struct ShellState {
     buffered_stdin: Option<BufferedStdin>,
     streaming_stdin: Option<StreamingStdin>,
     streaming_stdout: Option<StreamingStdout>,
+    job_control: bool,
+    pub(crate) terminal_worker: bool,
+    pipeline: Option<Arc<Mutex<pipeline::Worker>>>,
     jobs: Arc<Mutex<JobTable>>,
     interrupt: Arc<AtomicBool>,
     traces: Arc<Mutex<TraceStore>>,
@@ -1258,6 +1259,8 @@ pub struct ShellState {
     integer_vars: HashSet<String>,
     /// Active command allowlist (`confine`). `None` = unrestricted. Narrow-only.
     confine: Option<Arc<agsh_policy::AllowPolicy>>,
+    /// Logical shell identity for `$$`, distinct from the PID of a worker.
+    shell_pid: u32,
     /// PID of the most recent background command, for `$!`.
     last_bg_pid: std::cell::Cell<Option<u32>>,
     /// Current source line, for `$LINENO`.
@@ -1311,6 +1314,7 @@ struct GitCacheState {
     generation: u64,
 }
 
+const COMMAND_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 const GIT_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(1500);
 
 impl ShellState {
@@ -1332,6 +1336,29 @@ impl ShellState {
                 Err(key) => {
                     opaque_env.insert(key, value);
                 }
+            }
+        }
+        // A host launching agsh with an explicit cwd can leave PWD stale or
+        // absent. Keep a valid logical path (including a symlink) when supplied.
+        let cwd = env
+            .get("PWD")
+            .map(PathBuf::from)
+            .filter(|path| {
+                path == &cwd
+                    || (path.is_absolute()
+                        && path
+                            .components()
+                            .all(|c| !matches!(c, std::path::Component::ParentDir))
+                        && path.canonicalize().is_ok_and(|resolved| resolved == cwd))
+            })
+            .unwrap_or(cwd);
+        if cwd.is_absolute() {
+            if let Some(value) = cwd.to_str() {
+                opaque_env.remove(std::ffi::OsStr::new("PWD"));
+                env.insert("PWD".into(), value.into());
+            } else {
+                env.remove("PWD");
+                opaque_env.insert("PWD".into(), cwd.as_os_str().to_owned());
             }
         }
         let exported_vars = env
@@ -1366,6 +1393,7 @@ impl ShellState {
             abbreviations: BTreeMap::new(),
             functions: BTreeMap::new(),
             history: Arc::new(Mutex::new(HistoryStore::in_memory())),
+            private: false,
             history_read_fallback: true,
             path_cache: PathCache::default(),
             path_cache_value: None,
@@ -1392,6 +1420,9 @@ impl ShellState {
             buffered_stdin: None,
             streaming_stdin: None,
             streaming_stdout: None,
+            job_control: false,
+            terminal_worker: false,
+            pipeline: None,
             jobs: Arc::new(Mutex::new(JobTable::default())),
             interrupt: Arc::new(AtomicBool::new(false)),
             traces: Arc::new(Mutex::new(TraceStore::default())),
@@ -1417,6 +1448,7 @@ impl ShellState {
             readonly_vars: HashSet::new(),
             integer_vars: HashSet::new(),
             confine: None,
+            shell_pid: std::process::id(),
             last_bg_pid: std::cell::Cell::new(None),
             current_line: std::cell::Cell::new(1),
             rng: std::cell::Cell::new(
@@ -1605,6 +1637,11 @@ impl ShellState {
     /// Register a temp file backing a process substitution.
     pub fn register_proc_sub_temp(&mut self, path: PathBuf) {
         self.proc_sub_temps.push(path);
+    }
+
+    /// Return the original shell PID (`$$`), including inside a worker.
+    pub(crate) fn shell_pid(&self) -> u32 {
+        self.shell_pid
     }
 
     /// Record the PID of the most recent background command (`$!`).
@@ -1828,39 +1865,50 @@ impl ShellState {
         Ok(Some(count))
     }
 
-    /// True if `name` resolves to a builtin, alias, function, or PATH executable.
-    /// The PATH executable set is cached and rebuilt only when `$PATH` changes,
-    /// so this is cheap enough to call per keystroke (e.g. for highlighting).
+    /// Never perform filesystem I/O on the highlighting path.
     pub fn is_command_name(&self, name: &str) -> bool {
-        if name.is_empty() {
-            return false;
-        }
-        if crate::builtins::is_builtin(name)
-            || name == "agview" // top-level rich-view sugar (handled in main)
+        crate::builtins::is_builtin(name)
             || self.aliases.contains_key(name)
             || self.functions.contains_key(name)
-        {
-            return true;
-        }
-        if name.contains('/') {
-            return Path::new(name).exists();
-        }
-        let path = self.lookup("PATH").unwrap_or("").to_string();
-        if let Ok(mut cache) = self.command_names.lock() {
-            let stale = cache.as_ref().map(|(p, _)| p != &path).unwrap_or(true);
-            if stale {
-                let set: std::collections::HashSet<String> =
-                    crate::suggest::path_executables(&path)
-                        .into_iter()
-                        .collect();
-                *cache = Some((path, set));
+            || self
+                .matching_command_names(false)
+                .is_some_and(|names| names.binary_search_by(|s| s.as_str().cmp(name)).is_ok())
+    }
+
+    pub fn cached_command_names(&self) -> Option<Arc<Vec<String>>> {
+        self.matching_command_names(true)
+    }
+
+    fn matching_command_names(&self, fresh_only: bool) -> Option<Arc<Vec<String>>> {
+        let cache = self.command_names.try_lock().ok()?;
+        cache
+            .as_ref()
+            .filter(|c| {
+                c.cwd == self.cwd()
+                    && c.path == self.lookup("PATH").unwrap_or("")
+                    && (!fresh_only || c.updated.elapsed() < COMMAND_CACHE_TTL)
+            })
+            .map(|c| Arc::clone(&c.names))
+    }
+
+    /// The worker needs only these two values and the advisory cache, never
+    /// a clone of the execution state or the user's environment.
+    pub fn command_scan(&self) -> impl FnOnce() -> Arc<Vec<String>> + Send + 'static {
+        let cwd = self.cwd().to_path_buf();
+        let path = self.lookup("PATH").unwrap_or("").to_owned();
+        let cache = Arc::clone(&self.command_names);
+        move || {
+            let names = Arc::new(crate::suggest::executables_in(&path, &cwd));
+            if let Ok(mut cache) = cache.lock() {
+                *cache = Some(CommandNames {
+                    cwd,
+                    path,
+                    updated: Instant::now(),
+                    names: Arc::clone(&names),
+                });
             }
-            return cache
-                .as_ref()
-                .map(|(_, set)| set.contains(name))
-                .unwrap_or(false);
+            names
         }
-        false
     }
 
     /// The most recent `n` commands with exit code + duration (newest last), for
@@ -1996,12 +2044,27 @@ impl ShellState {
     /// Duration of the most recently finalized command, for the prompt.
     pub fn last_duration_ms(&self) -> Option<u64> {
         self.history
-            .lock()
+            .try_lock()
             .ok()
             .and_then(|s| s.entries().last().map(|e| e.duration_ms))
     }
 
-    /// The loaded token-economy configuration.
+    /// One-way launch policy. Changing a variable or a display mode later
+    /// cannot re-enable persistence in this interpreter.
+    pub fn make_private(&mut self) {
+        self.private = true;
+        self.history_read_fallback = false;
+        self.export_var("AGSH_PRIVATE", "1");
+        self.unset("AGSH_SESSION");
+        Arc::make_mut(&mut self.config).storage.store_raw = false;
+        self.trace_capture_budget =
+            Arc::new(TraceCaptureBudget::new(self.config.raw_storage_options()));
+    }
+
+    pub fn is_private(&self) -> bool {
+        self.private
+    }
+
     pub fn output_config(&self) -> &CompactorConfig {
         &self.config
     }
@@ -2047,6 +2110,11 @@ impl ShellState {
 
     pub fn request_exit(&mut self) {
         self.should_exit = true;
+    }
+
+    /// Keep the interactive shell open after an exit request.
+    pub fn cancel_exit(&mut self) {
+        self.should_exit = false;
     }
 
     pub(crate) fn request_return(&mut self, code: i32) {
@@ -2238,6 +2306,12 @@ impl ShellState {
         (id, pgid)
     }
 
+    pub(crate) fn set_trace_maintenance(&self, active: bool) {
+        self.trace_capture_budget
+            .maintenance
+            .store(active, Ordering::Relaxed);
+    }
+
     /// Capture a command's raw output so its `trace://<id>/...` references can
     /// be read back later (e.g. with the `trace` builtin).
     pub fn record_trace(
@@ -2273,12 +2347,24 @@ impl ShellState {
         exit_code: i32,
         streams: CapturedTraceStreams<'_>,
     ) -> io::Result<RawStreamRef> {
+        if self
+            .trace_capture_budget
+            .maintenance
+            .load(Ordering::Relaxed)
+        {
+            return Ok(RawStreamRef::disabled());
+        }
         let storage = self.config.raw_storage_options();
         let dir = if storage.enabled {
             self.trace_dir_for_storage()?
         } else {
             self.trace_dir()
         };
+        // Expire only during an explicitly enabled capture, never on launch
+        // or prompt redraw. The new trace pair cannot be selected by this scan.
+        if storage.enabled && self.config.storage.expire_raw {
+            let _ = self.trace_storage(true, false);
+        }
         let persisted = persist_trace_segments_to_dir(&dir, cmd_id, streams, storage);
         if persisted.is_ok() {
             // Exact bytes live on disk. Do not retain another bounded preview for
@@ -2435,6 +2521,9 @@ impl ShellState {
     /// completeness status as the allocating resolver. This supports bounded
     /// line/range/grep consumers without first loading a large trace into memory.
     pub fn open_trace_reader(&self, reference: &str) -> Option<TraceReader> {
+        if self.private {
+            return None;
+        }
         let (id, stream) = parse_trace_ref(reference);
         if let Some(raw) = self.disk_traces.lock().ok().and_then(|traces| {
             traces
@@ -2563,11 +2652,7 @@ impl ShellState {
             return notices;
         };
         for job in table.jobs.iter_mut() {
-            if job.state == JobState::Running {
-                if let Ok(Some(status)) = job.child.try_wait() {
-                    job.state = JobState::Done(job_exit_status(status));
-                }
-            }
+            job.poll();
         }
         for job in &mut table.jobs {
             if let JobState::Done(code) = job.state {
@@ -2604,23 +2689,37 @@ impl ShellState {
 
     /// Render the current job table for the `jobs` builtin.
     pub fn job_listing(&self) -> Vec<String> {
-        let Ok(mut table) = self.jobs.lock() else {
+        self.list_jobs(&[])
+    }
+
+    pub(crate) fn list_jobs(&self, args: &[String]) -> Vec<String> {
+        Self::list_table(&self.jobs, args)
+    }
+
+    fn list_table(jobs: &Mutex<JobTable>, args: &[String]) -> Vec<String> {
+        let Ok(mut table) = jobs.lock() else {
             return Vec::new();
         };
         // Refresh statuses first.
         for job in table.jobs.iter_mut() {
-            if job.state == JobState::Running {
-                if let Ok(Some(status)) = job.child.try_wait() {
-                    job.state = JobState::Done(job_exit_status(status));
-                }
-            }
+            job.poll();
         }
+        table.refresh_markers();
         let current = table.current;
         let previous = table.previous;
         table
             .jobs
             .iter()
+            .filter(|job| {
+                (!args.iter().any(|a| a == "-s") || job.state == JobState::Stopped)
+                    && (!args.iter().any(|a| a == "-r") || job.state == JobState::Running)
+                    && (args.iter().all(|a| a.starts_with('-'))
+                        || args.iter().any(|a| table.resolve_spec(a) == Some(job.id)))
+            })
             .map(|job| {
+                if args.iter().any(|a| a == "-p") {
+                    return job.pgid.to_string();
+                }
                 let marker = if Some(job.id) == current {
                     '+'
                 } else if Some(job.id) == previous {
@@ -2634,72 +2733,23 @@ impl ShellState {
                     JobState::Done(0) => "Done".to_string(),
                     JobState::Done(code) => format!("Exit {code}"),
                 };
-                format!("[{}]{}  {}\t{}", job.id, marker, status, job.command)
+                let pid = if args.iter().any(|a| a == "-l") {
+                    format!("{} ", job.pgid)
+                } else {
+                    String::new()
+                };
+                format!("[{}]{}  {pid}{}\t{}", job.id, marker, status, job.command)
             })
             .collect()
     }
 
     /// Resolve a job spec (`%n`, `%+`, `%-`, `%name`) or a bare PID to a pgid.
     pub fn job_pgid(&self, spec: &str) -> Option<i32> {
-        let table = self.jobs.lock().ok()?;
+        let mut table = self.jobs.lock().ok()?;
         let id = table.resolve_spec(spec)?;
-        table.jobs.iter().find(|j| j.id == id).map(|j| j.pgid)
-    }
-
-    pub fn set_job_running(&self, spec: &str) -> bool {
-        let Ok(mut table) = self.jobs.lock() else {
-            return false;
-        };
-        let Some(id) = table.resolve_spec(spec) else {
-            return false;
-        };
-        if let Some(job) = table.job_mut(id) {
-            job.state = JobState::Running;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Block until the given job (or all jobs if `spec` is None) finishes.
-    /// An explicit PID/job returns that job's status; no operand returns zero
-    /// after all known jobs complete, matching POSIX `wait`.
-    pub fn wait_for_jobs(&self, spec: Option<&str>) -> Option<i32> {
-        let wait_all = spec.is_none();
-        // Take the targeted child(ren) out of the table, then wait without
-        // holding the lock.
-        let mut targets: Vec<(usize, Child, String)> = Vec::new();
-        {
-            let mut table = self.jobs.lock().ok()?;
-            match spec {
-                Some(spec) => {
-                    let id = table.resolve_spec(spec)?;
-                    if let Some(pos) = table.jobs.iter().position(|j| j.id == id) {
-                        let job = table.jobs.remove(pos);
-                        targets.push((job.id, job.child, job.command));
-                    } else {
-                        return None;
-                    }
-                }
-                None => {
-                    let drained = std::mem::take(&mut table.jobs);
-                    for job in drained {
-                        targets.push((job.id, job.child, job.command));
-                    }
-                }
-            }
-            table.refresh_markers();
-        }
-        if targets.is_empty() {
-            return Some(0);
-        }
-        let mut last = 0;
-        for (_, mut child, _) in targets {
-            if let Ok(status) = child.wait() {
-                last = job_exit_status(status);
-            }
-        }
-        Some(if wait_all { 0 } else { last })
+        let job = table.job_mut(id)?;
+        job.poll();
+        (!matches!(job.state, JobState::Done(_))).then_some(job.pgid)
     }
 
     pub(crate) fn read_buffered_stdin_line(&mut self) -> io::Result<Option<String>> {
@@ -3216,6 +3266,8 @@ impl ShellState {
         integer_vars.sort();
         let snapshot = BackgroundSnapshot {
             version: BACKGROUND_SNAPSHOT_VERSION,
+            shell_pid: Some(self.shell_pid),
+            last_bg_pid: self.last_bg_pid(),
             arg0: self.arg0.clone(),
             vars: self.vars.clone(),
             exported_vars,
@@ -3289,6 +3341,8 @@ impl ShellState {
             .map(BackgroundActiveEnv::into_active)
             .transpose()?;
 
+        self.shell_pid = snapshot.shell_pid.unwrap_or_else(std::process::id);
+        self.last_bg_pid.set(snapshot.last_bg_pid);
         self.arg0 = snapshot.arg0;
         self.vars = snapshot.vars;
         self.values = self
@@ -3490,9 +3544,12 @@ impl ShellState {
     /// Switch to a file-backed history store, loading existing entries. Called
     /// once by the interactive binary; tests and subshells stay in-memory.
     pub fn load_persistent_history(&self) {
+        if self.private {
+            return;
+        }
         if let Some(path) = history::default_history_path() {
             if let Ok(mut store) = self.history.lock() {
-                *store = HistoryStore::with_file(path, 50_000);
+                *store = HistoryStore::with_file(path, history::DEFAULT_MAX_ENTRIES);
             }
         }
     }
@@ -3508,6 +3565,9 @@ impl ShellState {
         line: impl Into<String>,
         output_mode: Option<OutputMode>,
     ) {
+        if self.private || self.pipeline.is_some() {
+            return;
+        }
         let line = line.into();
         if line.trim().is_empty() {
             return;
@@ -3518,9 +3578,14 @@ impl ShellState {
         entry.session_id = self.lookup("AGSH_SESSION").map(str::to_string);
         entry.output_mode = output_mode.map(|mode| mode.as_str().to_string());
         entry.command_family = command_family(&entry.command);
-        if let Some(git) = self.git_context() {
-            entry.git_root = Some(git.root.display().to_string());
-            entry.git_branch = git.branch;
+        // One-shot invocations keep only in-memory history. Never run Git to
+        // annotate history. Interactive entries only need root and HEAD.
+        let persistent = self.history.lock().is_ok_and(|s| s.is_file_backed());
+        if persistent {
+            if let Some((root, branch)) = agsh_index::project::git_identity(self.cwd()) {
+                entry.git_root = Some(root.display().to_string());
+                entry.git_branch = branch;
+            }
         }
         if let Ok(mut store) = self.history.lock() {
             store.push(entry);
@@ -3541,6 +3606,9 @@ impl ShellState {
 
     /// Attach the exit code and wall-clock duration to the most recent command.
     pub fn finalize_history(&self, exit_code: i32, duration_ms: u64) {
+        if self.pipeline.is_some() {
+            return;
+        }
         if let Ok(mut store) = self.history.lock() {
             store.finalize_last(exit_code, duration_ms);
         }
@@ -3586,7 +3654,7 @@ impl ShellState {
             return in_memory;
         }
         let mut entries = history::default_history_path()
-            .map(|path| history::load_entries_read_only(&path, 50_000))
+            .map(|path| history::load_entries_read_only(&path, history::DEFAULT_MAX_ENTRIES))
             .unwrap_or_default();
         entries.append(&mut in_memory);
         entries
@@ -3601,10 +3669,11 @@ impl ShellState {
 
     /// The most recent command beginning with `prefix`, for autosuggestion.
     pub fn history_suggest(&self, prefix: &str) -> Option<String> {
-        self.history
-            .lock()
-            .ok()
-            .and_then(|s| s.suggest(prefix).map(str::to_string))
+        self.history.try_lock().ok().and_then(|s| {
+            s.suggest(prefix)
+                .filter(|line| !crate::sensitive_assignment(line))
+                .map(str::to_string)
+        })
     }
 
     /// Fuzzy-search history, ranked by relevance and frecency (newest-first ties).
@@ -3617,6 +3686,13 @@ impl ShellState {
                     .cloned()
                     .collect()
             })
+            .unwrap_or_default()
+    }
+
+    pub fn history_snapshot(&self) -> history::HistorySnapshot {
+        self.history
+            .lock()
+            .map(|s| s.snapshot())
             .unwrap_or_default()
     }
 
@@ -3672,19 +3748,14 @@ impl ShellState {
         }
     }
 
-    fn clear_path_cache(&mut self) {
+    pub(crate) fn hashed_paths(&self) -> Vec<&PathBuf> {
+        self.path_cache.paths()
+    }
+
+    pub(crate) fn clear_path_cache(&mut self) {
         self.path_cache.clear();
         self.path_cache_value = None;
     }
-}
-
-fn job_exit_status(status: std::process::ExitStatus) -> i32 {
-    use std::os::unix::process::ExitStatusExt;
-
-    status
-        .code()
-        .or_else(|| status.signal().map(|signal| 128 + signal))
-        .unwrap_or(1)
 }
 
 fn cached_executable_exists(path: &Path) -> bool {
@@ -4333,6 +4404,22 @@ mod background_snapshot_tests {
     use std::time::Duration;
 
     #[test]
+    fn shell_identity_and_background_pid_survive_subshell_handoff() {
+        let mut parent = ShellState::from_current_process();
+        parent.shell_pid = 4242;
+        parent.set_last_bg_pid(4243);
+        let mut child = ShellState::from_current_process();
+        child
+            .restore_background_snapshot(&parent.encode_background_snapshot().unwrap())
+            .unwrap();
+        assert_eq!(child.shell_pid(), 4242);
+        assert_eq!(child.last_bg_pid(), Some(4243));
+        assert_eq!(child.job_pgid("%1"), None);
+        child.set_last_bg_pid(4244);
+        assert_eq!(parent.last_bg_pid(), Some(4243));
+    }
+
+    #[test]
     fn malformed_or_oversized_snapshot_does_not_mutate_state() {
         let mut state = ShellState::from_current_process();
         state.set_var("AGSH_SNAPSHOT_SENTINEL", "before");
@@ -4555,6 +4642,40 @@ mod background_snapshot_tests {
 mod git_cache_tests {
     use super::{GitContext, ShellState};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn editor_hints_do_not_wait_for_a_busy_store() {
+        let state = ShellState::from_current_process();
+        let _guard = state.history.lock().unwrap();
+        assert_eq!(state.last_duration_ms(), None);
+        assert!(state.history_suggest("ec").is_none());
+    }
+
+    #[test]
+    fn stale_command_scan_cannot_answer_for_another_cwd_or_path() {
+        let mut state = ShellState::from_current_process();
+        state.export_var("PATH", "/bin");
+        let old = state.command_scan();
+        state.set_cwd(std::env::temp_dir().join("another-project"));
+        old();
+        assert!(state.cached_command_names().is_none());
+        state.command_scan()();
+        assert!(state.is_command_name("sh"));
+        // Expiry requests a refresh on Tab or the next prompt. Pausing in
+        // the middle of typing should preserve the last valid highlighting.
+        state
+            .command_names
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .updated -= super::COMMAND_CACHE_TTL + Duration::from_secs(1);
+        assert!(state.cached_command_names().is_none());
+        assert!(state.is_command_name("sh"));
+        state.export_var("PATH", "/missing");
+        assert!(!state.is_command_name("sh"));
+        assert!(state.is_command_name("cd"));
+    }
 
     #[test]
     fn prompt_git_context_returns_before_a_slow_refresh() {

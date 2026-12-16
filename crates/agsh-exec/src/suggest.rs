@@ -95,23 +95,59 @@ pub fn install_hint(name: &str) -> Option<&'static str> {
 
 /// Executable file names found across the directories of `path_var` (`$PATH`).
 pub fn path_executables(path_var: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    for dir in path_var.split(':').filter(|d| !d.is_empty()) {
-        let Ok(entries) = fs::read_dir(dir) else {
+    executables_in(path_var, std::path::Path::new("."))
+}
+
+/// Completion can outlive a directory change. Anchor even empty and relative
+/// components to the original cwd and match the resolver's permission check.
+pub fn executables_in(path_var: &str, cwd: &std::path::Path) -> Vec<String> {
+    let mut names = BTreeSet::new();
+    let mut bytes = 0;
+    let mut remaining = 32_768usize;
+    for dir in path_var.split(':').take(512) {
+        let Ok(entries) = fs::read_dir(cwd.join(dir)) else {
             continue;
         };
-        for entry in entries.flatten() {
-            if let Ok(name) = entry.file_name().into_string() {
-                names.push(name);
+        for entry in entries.take(remaining).flatten() {
+            remaining -= 1;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !name.chars().any(char::is_control)
+                && !names.contains(&name)
+                && agsh_compat::is_executable_file(&entry.path())
+            {
+                bytes += name.len();
+                names.insert(name);
+            }
+            if remaining == 0 || bytes >= 1024 * 1024 || names.len() >= 8192 {
+                return names.into_iter().collect();
             }
         }
     }
-    names
+    names.into_iter().collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_index_checks_permissions_and_resolves_against_captured_cwd() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("agsh-index-{}", std::process::id()));
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        for file in ["here", "bin/there", "bin/data"] {
+            fs::write(dir.join(file), "data").unwrap();
+            if !file.ends_with("data") {
+                fs::set_permissions(dir.join(file), fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        assert_eq!(executables_in(":bin:bin", &dir), ["here", "there"]);
+        fs::set_permissions(dir.join("here"), fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(executables_in(".:bin", &dir), ["there"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn edit_distance_counts_transposition_as_one() {

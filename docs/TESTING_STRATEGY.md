@@ -12,9 +12,16 @@ scripts/check-interactive.sh
 ```
 
 `scripts/check.sh` runs release/installer validation, `cargo fmt --check`, all
-workspace tests, Clippy with warnings denied, a locked build, golden checks, the
-Bash differential suite, and the POSIX `sh` differential suite. The interactive
-script builds the binary and runs the PTY emulator suite separately. On
+workspace tests, Clippy with warnings denied, a locked build, development
+workflows, golden checks, the Bash differential suite and the POSIX `sh`
+differential suite. The interactive script runs the editor emulator,
+[controlling-terminal workflows](../tests/workflows/terminal.py) and
+[interactive Bash comparisons](../tests/differential/interactive.py).
+Both CI and the release workflow require these suites on Ubuntu and macOS.
+The nested-shell test runs four rounds of suspend, resume, cancellation and
+terminal recovery by default. Set `AGSH_STRESS_ROUNDS` to 1–100 for a
+shorter or longer local run. All terminal tests use isolated state. See
+[workflow verification](WORKFLOWS.md#reproduce) for a separate Vim probe. On
 Apple-silicon macOS, the main check also runs x86_64 raw-exec unit tests under
 Rosetta and verifies an x86_64 agsh can hand off to an arm64-only target; CI and
 release gates require the cross target instead of silently skipping it.
@@ -42,6 +49,14 @@ release gates require the cross target instead of silently skipping it.
    With no argument it runs explicit `linux-x86_64` and `darwin-arm64` fixtures;
    The CI and release gates map those fixtures to their Ubuntu and macOS runners
    without consulting the host's real `uname` for target selection.
+9. [Development workflows](../tests/workflows/run.py) exercise shell entry
+   points, Python activation, Git probes, a stalled broker, raw output through a
+   PTY and an explicitly launched Bash runner. The optional
+   [toolchain checks](../tests/workflows/toolchains.py) run local Git, Cargo
+   and npm projects. They also check the Docker CLI version when available.
+10. [Release benchmarks](../tests/perf/run.py) check bytes and exit status
+    while timing commands and PTY interactions. See the [milestone report](SHELL_PERFORMANCE.md)
+    for fixtures, results and limits. Timings are advisory on shared machines.
 
 ## Isolation rules
 

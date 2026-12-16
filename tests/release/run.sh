@@ -33,6 +33,19 @@ fi
 grep -F -q 'does not match workspace version' "$TMP/stable.err"
 
 workflow="$ROOT/.github/workflows/release.yml"
+# Both workflows must run the same shell behavior checks on each supported OS.
+for file in "$workflow" "$ROOT/.github/workflows/ci.yml"; do
+    for suite in workflows/run interactive/run workflows/terminal differential/interactive; do
+        awk -v cmd="python3 tests/$suite.py" '
+            /^  [a-zA-Z_-]+:/ { in_test = ($1 == "test:") }
+            in_test && index($0, cmd) && $0 ~ /^ +((run: )?python3 )/ { found = 1 }
+            END { exit !found }
+        ' "$file" || {
+            printf 'release tests: missing %s in %s test job\n' "$suite" "$file" >&2
+            exit 1
+        }
+    done
+done
 [ "$(grep -F -c 'if [ "${{ github.event.repository.private }}" != false ]; then' "$workflow")" -eq 1 ]
 grep -F -q -- 'public release workflow requires the repository to remain public' "$workflow"
 grep -F -q -- "if: github.event_name != 'push' || github.event.deleted == false" "$workflow"

@@ -74,6 +74,25 @@ fn job_env(state: &ShellState) -> Vec<(String, String)> {
 /// broker isn't running (never autostarts one), when nothing is detached, or
 /// inside a kept session itself.
 pub fn detached_sessions_hint(state: &ShellState) -> Option<String> {
+    detached_hint_text().map(|text| state.theme().paint(agsh_style::Role::Muted, &text))
+}
+
+/// Best effort only. The prompt polls this channel between commands so even a
+/// stalled broker can't delay input or write over a partially edited line.
+pub fn request_detached_hint(state: &ShellState) -> std::sync::mpsc::Receiver<String> {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let theme = state.theme();
+    let _ = std::thread::Builder::new()
+        .name("agsh-kept-hint".into())
+        .spawn(move || {
+            if let Some(text) = detached_hint_text() {
+                let _ = sender.send(theme.paint(agsh_style::Role::Muted, &text));
+            }
+        });
+    receiver
+}
+
+fn detached_hint_text() -> Option<String> {
     if std::env::var_os("AGSH_KEPT").is_some() {
         return None;
     }
@@ -90,7 +109,7 @@ pub fn detached_sessions_hint(state: &ShellState) -> Option<String> {
         "agsh: {detached} detached agsh session{} running — `agsh --attach` reattaches",
         if detached == 1 { "" } else { "s" }
     );
-    Some(state.theme().paint(agsh_style::Role::Muted, &line))
+    Some(line)
 }
 
 pub fn builtin_keep(args: &[String], state: &mut ShellState) -> CommandOutcome {

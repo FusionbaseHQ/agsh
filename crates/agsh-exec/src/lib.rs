@@ -26,6 +26,21 @@ pub use state::{
     restore_background_snapshot_stdin, ResolvedTrace, ShellFunction, ShellState, TraceReader,
 };
 
+pub use agsh_output::is_sensitive_env_name;
+
+/// Conservative check for assignment hints and command titles. This never
+/// changes execution, expansion or the real child's environment.
+pub fn sensitive_assignment(line: &str) -> bool {
+    line.split(|c: char| c.is_whitespace() || ";|&()".contains(c))
+        .any(|word| {
+            word.split_once('=').is_some_and(|(key, _)| {
+                is_sensitive_env_name(
+                    key.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_'),
+                )
+            })
+        })
+}
+
 /// Enforce the sticky session allowlist for builtins that intentionally launch
 /// an external process without re-entering the main executor.
 pub(crate) fn confined_external_denial(
@@ -72,10 +87,8 @@ pub fn history_index_allows_syntax_highlight(index: usize, total: usize) -> bool
 /// interrupt flag so the shell interrupts loops/commands instead of dying.
 /// Foreground children still receive terminal signals directly.
 ///
-/// Known gaps (see SHIP_READINESS_PLAN P0-10): SIGTERM/SIGHUP are not handled, so
-/// a kill at the raw-mode prompt can leave the terminal non-canonical until the
-/// next `reset`; and SIGTTOU/SIGTTIN are not yet ignored (only relevant once
-/// job-control terminal handoff lands).
+/// SIGTTOU is masked only during terminal transfer. The line editor
+/// separately handles terminal restoration on SIGTERM/SIGHUP.
 pub fn install_signal_handlers(state: &ShellState) -> std::io::Result<()> {
     use signal_hook::consts::{SIGINT, SIGQUIT};
     signal_hook::flag::register(SIGINT, state.interrupt_flag())?;

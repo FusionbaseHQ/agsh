@@ -73,6 +73,8 @@ jobs:
         run: AGSH_REQUIRE_ROSETTA_CHECK=1 scripts/check-rosetta.sh
       - name: cargo test
         run: cargo test --workspace --locked --verbose
+      - name: development workflows
+        run: python3 tests/workflows/run.py
       - name: golden checks
         run: python3 tests/checks/run.py tests/checks/*.agsh
       - name: differential vs bash
@@ -80,4 +82,7 @@ jobs:
       - name: POSIX vs sh
         run: python3 tests/differential/posix.py
       - name: interactive (PTY) tests
-        run: python3 tests/interactive/run.py
+        run: |
+          python3 tests/interactive/run.py
+          python3 tests/workflows/terminal.py
+          python3 tests/differential/interactive.py

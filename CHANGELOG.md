@@ -4,17 +4,71 @@ All notable changes to `agsh` are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project aims to
 follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-`0.2.0` is the first supported pre-1.0 preview. The obsolete `v0.1.0` tag is
-retired with this release; the older changelog section remains only as a record
+`0.2.0` is the first supported pre-1.0 preview. The obsolete `v0.1.0` tag was
+retired with that release; the older changelog section remains only as a record
 of the unsupported private development milestone.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-16
+
+This release makes agsh easier to use as an everyday interactive shell, with
+terminal job control, private sessions and a more responsive editor.
+
+### Added
+- Foreground terminal handoff for interactive raw jobs, Ctrl-Z, `fg`, `bg`,
+  stopped pipeline state, and `-l`, `-p`, `-r` and `-s` filters for `jobs`.
+- Leaving an interactive shell with stopped jobs warns first, so a suspended
+  editor is not ended by accident. Repeat `exit` or Ctrl-D to leave anyway.
+- `agsh --private` (or `AGSH_PRIVATE=1`) starts a session without agsh history,
+  journal, persisted traces or kept jobs.
+- `resume preview [N]` shows what a restore would change without applying it.
+  The journal now records integer and exported-but-unset variables.
+- `agtrace storage` and `agtrace prune --dry-run` show potential age expiry.
+  Existing `raw_retention` settings remain inactive until you explicitly set
+  `[storage] expire_raw = true`. This enables removal of **existing** eligible
+  traces at the next capture or `agtrace prune --apply`.
+- `cd -L`/`-P`, `pwd -L`/`-P`, `cd --` and `type -a`.
+- The POSIX `hash` builtin. Activation scripts from Python 3.12 and later call
+  `hash -r`, which failed on Linux.
+
 ### Changed
+- The interactive default output mode from `token.toml` applies only at a
+  prompt. Command strings, scripts and piped input stay raw even when a client
+  allocates a terminal for them. `--output`, `AGSH_OUTPUT_MODE` and per-command
+  wrappers still apply.
+- History search, completion and command highlighting no longer wait for PATH
+  scans, Git status or the keep broker. Starting a command inside a Git
+  repository no longer runs a status probe.
+- A recursive `**` pattern that exceeds its
+  [resource limits](docs/CONFIGURATION.md#resource-limits) fails before the
+  command runs or the array is assigned. It no longer follows symbolic links
+  to directories. Other patterns are not limited.
+- A single paste is limited to 1 MiB. A larger one cancels the line. Discovery
+  of agent transcripts by `sessions` is bounded.
+- The journal and autosuggestions skip variables whose names indicate a
+  secret, such as `*_TOKEN` and `*_PASSWORD`.
+- Run the development workflows, terminal job-control tests and interactive
+  Bash comparisons in both CI and the release test gate.
 - Align the tagged-release gates and documentation with the repository's public
   launch. Future publication remains fail-closed on an exact annotated tag,
   public visibility, checksums, and Apple signing/notarization, and verifies
   release immutability immediately after publication.
+
+### Fixed
+- Sourcing a file that defines a multiline function as `name () {` works, which
+  includes activating a Python virtual environment.
+- Interactive pipelines preserve `$$`, `$!`, visible jobs and the shell's
+  in-memory history. A failed builtin in a live pipeline now sends its
+  diagnostic to the selected file descriptor.
+- A missing or stale inherited `PWD` is repaired at startup for child processes.
+- The editor positions the cursor correctly for wide characters, combining
+  marks and emoji, and after a terminal resize.
+
+### Security
+- Update `serde_json` to 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
+  RUSTSEC-2026-0659) and `rustix` to 1.1.6 (RUSTSEC-2026-0486). No use of the
+  affected functionality was found in agsh.
 
 ## [0.2.0] - 2026-08-26
 

@@ -1073,7 +1073,9 @@ fn update_function_body_depth(token: &crate::lexer::Token, depth: &mut usize) {
     }
 }
 
-fn starts_function_body(tokens: &[crate::lexer::Token]) -> bool {
+/// True when a complete header opens a function body. Also used by the
+/// sourced-file reader when deciding which physical lines belong together.
+pub fn starts_function_body(tokens: &[crate::lexer::Token]) -> bool {
     let Some(last) = tokens.last() else {
         return false;
     };

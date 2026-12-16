@@ -6,7 +6,7 @@ because types or command-line syntax exist for it.
 
 ## Release stance
 
-`agsh` 0.2.0 is the first supported public **pre-1.0 preview**. The local
+`agsh` 0.3.0 is a supported public **pre-1.0 preview**. The local
 interactive shell, command executor, output layer, and keep broker have broad
 automated coverage on macOS and Ubuntu, but the project does not claim complete
 POSIX/Bash compatibility or general production maturity. Optional capabilities
@@ -22,10 +22,10 @@ confinement and the authenticated agent server are not implemented. See
 | 1: command compatibility | Implemented with gaps | Resolver, PATH lookup/cache, `type`, `which`, `command`, `external`, and `builtin` | Continue differential compatibility work |
 | 2: expansion semantics | Substantial | Quoted segments, parameters, command/arithmetic substitution, brace/tilde/glob expansion, arrays, and many Bash extensions | POSIX certification and full Bash compatibility are not claimed |
 | 3: processes and terminal | Substantial | Pipelines, redirects, background jobs, signals, PTYs, and the persistent keep broker | More adversarial descriptor/job-control coverage and cross-platform soak testing |
-| 4: token-economy output | Implemented for foreground capture with bounded retention | Seven output modes, exact raw stream separation, capped disk traces, semantic compactors, TOML rules, and budgets | Add ordered durable async capture; enforce the currently declarative duration-based retention setting |
+| 4: token-economy output | Implemented for foreground capture with bounded retention | Seven output modes, exact raw stream separation, capped disk traces, semantic compactors, TOML rules, and budgets | Add ordered durable async capture and broader retention stress tests |
 | 5: agent protocol | Schema/codec only | Bounded JSONL codec and session path model | Authenticated server, operation dispatch, cancellation, ownership, Unix socket, approval store, and MCP adapter |
 | 6: security and sandboxing | Partial, macOS only | Deterministic risk/policy logic and fail-closed macOS Seatbelt presets | Linux Landlock/namespaces/seccomp/cgroups/network backend; approval persistence; minimal agent environment; adversarial isolation suite |
-| 7: terminal UX/performance | Partial | Native editor, history/completion, rendering, project index, session journal, and broker | Formal startup/latency budgets, benchmark regression gates, and wider terminal compatibility testing |
+| 7: terminal UX/performance | Partial | Native editor, history/completion, rendering, project index, session journal, and broker | Calibrate [timing targets](ROADMAP.md#proposed-performance-targets) on dedicated runners and expand terminal compatibility testing |
 
 ## Known incompatibilities and unsupported scope
 
@@ -34,13 +34,20 @@ confinement and the authenticated agent server are not implemented. See
 - Native mode implements a large POSIX/Bash-inspired surface, not every Bash,
   zsh, fish, or POSIX edge case. Run important scripts with their declared
   interpreter until they pass the differential/golden suites under `agsh`.
+- [Milestones 1 and 2](SHELL_PERFORMANCE.md) cover Python environment
+  activation, `cd --`, logical and physical navigation, `type -a` and raw
+  automation under a PTY. Shell-specific options and diagnostics can still
+  differ. In particular, closing stdout before a builtin `echo` omits Bash's
+  write-error diagnostic. The differential suite tracks this difference.
 - Indexed arrays currently use dense storage, so unsetting an element shifts
   later numeric indices instead of preserving Bash-style sparse indices.
 - `declare` supports common attributes, but `+x`/`+r`, advanced function flags
   and filtering are incomplete; `declare -g` also cannot yet bypass a same-name
   local variable.
-- Crash-journal replay does not preserve exported-but-unset state or integer
-  attributes.
+- [Milestones 3 and 4](WORKFLOWS.md) cover interactive process groups,
+  private sessions, retention and crash recovery. New journals preserve
+  exported-but-unset scalars and integer attributes. Old records cannot
+  reconstruct attributes they never stored.
 - Session-journal appends are bounded and tolerate malformed records, but are
   not synchronously flushed at every command boundary; abrupt power loss can
   lose recent deltas that had not reached durable storage.
@@ -130,10 +137,10 @@ confinement and the authenticated agent server are not implemented. See
   The collector must write private bounded data/metadata files, record
   direct-child status and truncation, and attach durable job-log references to
   the parent observation without injecting text into command stdout/stderr.
-- `jobs`, `wait`, and process-group signaling are implemented, including PID
-  operands and signal exit status. Full interactive terminal job control is not:
-  `fg`/`bg` do not yet perform `tcsetpgrp` handoff or complete stopped-process
-  tracking, so they must not be presented as mature Bash-equivalent job control.
+- Raw interactive external commands and pipelines get terminal foreground
+  process groups. `fg`, `bg`, `jobs` and `wait` track stopped and completed jobs.
+  The [tested routes](WORKFLOWS.md#job-control) exclude general suspension
+  of in-process builtins, final shell readers and observation-mode capture.
 - Input process substitution (`<(...)`) is synchronous and private-temp-file
   backed. It preserves finite output exactly, but does not provide Bash's
   concurrent `/dev/fd` behavior; it fails explicitly if the shared raw-capture
@@ -161,23 +168,33 @@ confinement and the authenticated agent server are not implemented. See
   files are excluded, restore overwrites tracked files below the cwd, and Git
   subprocess capture/time limits can make the operation fail explicitly.
 - `[storage] max_raw_per_command` is a shared stdout/stderr ceiling and
-  `store_raw = false` suppresses persistence. `[storage] raw_retention` remains
-  reserved; persisted traces are currently retained by bounded file count.
+  `store_raw = false` suppresses persistence. File count and byte caps remain
+  active. Age expiry [requires explicit opt-in](TOKEN_ECONOMY.md#trace-expiry).
 - macOS confinement relies on the platform's deprecated `sandbox-exec` surface;
   it needs regression testing on every OS version the project advertises.
 
 ## Production priorities
 
-1. Keep raw pipes, redirects, files, and child streams byte-exact under load and
-   add a regression for every discovered corruption/deadlock case.
-2. Close documented parser/executor differences and expand descriptor, signal,
-   TTY, non-UTF-8, and resource-exhaustion tests.
-3. Implement and adversarially test Linux kernel confinement before advertising
-   strict security on Ubuntu.
-4. Build the authenticated agent operation server only after capability
-   derivation, minimal environments, trace authorization, approvals, and bounded
-   streaming are enforceable end to end.
-5. Add reproducible performance budgets and supported-OS compatibility runs.
+The [modular roadmap](ROADMAP.md) breaks these priorities into proposed
+changes, dependencies and acceptance tests. The [implementation review](IMPLEMENTATION_REVIEW.md)
+records the measurements and concrete cases behind that ordering.
+
+1. Protect existing workflows. Extend coverage of sourcing, navigation,
+   command lookup and raw defaults. Keep pipes, redirects, files and child
+   streams byte-exact under load. Add a regression for every discovered
+   corruption or deadlock.
+2. Measure startup, history and completion on macOS and Ubuntu. Remove
+   blocking work from the path between a keystroke and a usable prompt.
+3. Complete terminal job control. Expand descriptor, signal, TTY, non-UTF-8
+   and resource-exhaustion tests.
+4. Make it easy to reconnect to a kept process or restore recorded shell
+   state. Show what was saved and let users control local retention.
+
+Optional agent features have independent release criteria. Implement and
+adversarially test Linux kernel confinement before advertising strict security
+on Ubuntu. Enable an authenticated agent operation server only after capability
+derivation, minimal environments, trace authorization, approvals and bounded
+streaming are enforceable end to end.
 
 ## Required gates
 

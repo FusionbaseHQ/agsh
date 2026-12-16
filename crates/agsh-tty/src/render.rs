@@ -1,9 +1,11 @@
 //! Build the terminal byte sequence that repaints the edit line.
 //!
 //! Uses a linenoise-style multi-row refresh: move to the top of the previously
-//! rendered region, clear it, repaint, then place the cursor. Display width is
-//! approximated as one column per `char` (wide-character support is future
-//! work); the positioning math is pure and unit-tested.
+//! rendered region, clear it, repaint, then place the cursor. Terminal
+//! positions use cells, while completion offsets use scalar indices.
+
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 /// Row of the last printed cell, and the (row, col) of the cursor, for content
 /// of `total_visible` cells with the cursor at `cursor_visible` cells, wrapped
@@ -79,7 +81,10 @@ pub fn render_block(
     let input_rows = total_visible.saturating_sub(1) / cols + 1;
     let cursor_row = cursor_visible / cols;
     let cursor_col = cursor_visible % cols;
-    let new_rows = input_rows + menu_lines.len();
+    // At an exact wrap, terminals leave the cursor on the previous cell
+    // until another glyph is printed. Materialize the editable next row.
+    let pending_wrap = cursor_row >= input_rows;
+    let new_rows = input_rows + usize::from(pending_wrap) + menu_lines.len();
 
     let mut out = String::new();
     // 1. From the old cursor position, drop to the bottom of the old block, then
@@ -98,9 +103,17 @@ pub fn render_block(
     }
     // 2. Repaint the input line and the menu rows below it.
     out.push_str(content);
+    if pending_wrap && !content.ends_with("\r\n") {
+        out.push_str("\r\n");
+    }
     for line in menu_lines {
         out.push_str("\r\n");
-        out.push_str(line);
+        let plain = plain_text(line);
+        if plain.width() >= cols {
+            out.push_str(clip_cells(&plain, cols.saturating_sub(1)));
+        } else {
+            out.push_str(line);
+        }
     }
     // 3. From the bottom of the new block, move up to the input cursor row.
     let bottom = new_rows.saturating_sub(1);
@@ -164,11 +177,49 @@ pub fn refresh_with_menu(
     (out, cursor_row)
 }
 
-/// Visible width of a string, ignoring ANSI escape sequences (CSI/SGR) and OSC
-/// sequences (e.g. shell-integration marks), counting one column per remaining
-/// `char`.
+/// Width excluding terminal control sequences.
 pub fn visible_width(s: &str) -> usize {
-    let mut width = 0usize;
+    plain_text(s).width()
+}
+
+pub fn clip_cells(s: &str, cells: usize) -> &str {
+    let mut width = 0;
+    for (offset, cluster) in s.grapheme_indices(true) {
+        width += cluster.width();
+        if width > cells {
+            return &s[..offset];
+        }
+    }
+    s
+}
+
+/// A two-cell glyph at the final column moves intact to the next row.
+pub fn advance_cells(text: &str, mut pos: usize, cols: usize) -> usize {
+    let cols = cols.max(1);
+    let mut pending = pos > 0 && pos.is_multiple_of(cols);
+    for cluster in text.graphemes(true) {
+        if cluster == "\n" || cluster == "\r\n" {
+            if !pending {
+                pos += cols - pos % cols;
+            }
+            pending = false;
+        } else {
+            let width = cluster.width().min(cols);
+            if pos % cols + width > cols {
+                pos += cols - pos % cols;
+            }
+            pos += width;
+            pending = pos > 0 && pos.is_multiple_of(cols);
+        }
+    }
+    pos
+}
+
+pub fn plain_text(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains('\x1b') {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::new();
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\u{1b}' {
@@ -199,9 +250,9 @@ pub fn visible_width(s: &str) -> usize {
             }
             continue;
         }
-        width += 1;
+        out.push(c);
     }
-    width
+    std::borrow::Cow::Owned(out)
 }
 
 #[cfg(test)]
@@ -231,6 +282,16 @@ mod tests {
         assert!(seq.contains("\x1b[0J"));
         assert!(seq.contains("PROMPT"));
         assert_eq!(new_row, 0);
+    }
+
+    #[test]
+    fn cell_width_and_wrap_respect_graphemes_and_newlines() {
+        assert_eq!(visible_width("\x1b[31me\u{301}\x1b[0m界👨‍💻"), 5);
+        assert_eq!(advance_cells("a界b", 0, 2), 5);
+        assert_eq!(advance_cells("ab\n\nx", 0, 2), 5);
+        assert_eq!(advance_cells("x\n界", 0, 8), 10);
+        assert_eq!(clip_cells("a👨‍💻z", 2), "a");
+        assert_eq!(clip_cells("a👨‍💻z", 3), "a👨‍💻");
     }
 
     #[test]

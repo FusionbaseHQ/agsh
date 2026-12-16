@@ -107,6 +107,42 @@ def scenario_line_editing():
         s.close()
 
 
+def scenario_async_completion():
+    with tempfile.TemporaryDirectory() as d:
+        with open(os.path.join(d, "unique-source.txt"), "w") as file:
+            file.write("from-async-tab\n")
+        s = Session()
+        try:
+            s.send("cd '" + d + "'" + ENTER, .3)
+            s.send("cat unique-s" + TAB, .35)
+            out = s.send(ENTER, .3)
+            check("filesystem completion inserts the correct path", b"from-async-tab\r\n" in out,
+                  repr(out[-280:]))
+            out = s.send("echo unique-s" + TAB + "uffix" + ENTER, .4)
+            check("rapid edits supersede pending completion", b"unique-suffix\r\n" in out,
+                  repr(out[-280:]))
+        finally:
+            s.close()
+
+
+def scenario_edit_unicode_and_paste():
+    import fcntl
+    import struct
+    import termios
+    s = Session(cols=45)
+    try:
+        # Verify the executed bytes independently of termemu's character widths.
+        out = s.send("echo find-e\u0301👨‍💻!" + "\x1b[D\x7f\x7f" + ENTER, .45)
+        check("delete two graphemes", b"find-!\r\n" in out, repr(out[-300:]))
+        fcntl.ioctl(s.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 29, 0, 0))
+        out = s.send("\x1b[200~echo first\r\necho second\x1b[201~", .2)
+        check("paste waits for enter", b"\x1b]133;D;" not in out)
+        out = s.send(ENTER, .45)
+        check("multiline paste after resize", b"first\r\nsecond\r\n" in out, repr(out[-300:]))
+    finally:
+        s.close()
+
+
 def scenario_completion_dropdown():
     s = Session()
     try:
@@ -796,6 +832,8 @@ SCENARIOS = [
     scenario_huge_history_ghost_is_clipped,
     scenario_basic_echo,
     scenario_line_editing,
+    scenario_async_completion,
+    scenario_edit_unicode_and_paste,
     scenario_completion_dropdown,
     scenario_multiline_history_no_staircase,
     scenario_ctrl_c_aborts_line,

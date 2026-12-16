@@ -35,6 +35,7 @@ pub fn builtin_names() -> &'static [&'static str] {
         "true",
         "false",
         "type",
+        "hash",
         "which",
         "command",
         "external",
@@ -482,6 +483,7 @@ pub fn is_builtin(name: &str) -> bool {
             | "true"
             | "false"
             | "type"
+            | "hash"
             | "which"
             | "command"
             | "external"
@@ -711,6 +713,9 @@ journal from being offered twice; resume is not transactional.
 agtrace — inspect the raw output captured in capturing modes (addressable as trace://).
 
   agtrace                       list recent captured commands
+  agtrace storage               inspect files, bytes and expiry eligibility
+  agtrace prune --dry-run       list files older than storage.raw_retention
+  agtrace prune --apply         expire files when storage.expire_raw is enabled
   agtrace <id>                  print up to 16 MiB of retained raw stdout
   agtrace <id> --head N         print the first N lines
   agtrace <id> --tail N         print the last N lines
@@ -854,13 +859,28 @@ pub fn run_builtin(
 ) -> Result<CommandOutcome, ShellError> {
     let name = invocation.command_name().unwrap_or_default();
     let args = &invocation.argv[1..];
+    if state.is_private() && matches!(name, "keep" | "agjob" | "sessions" | "resume" | "agtrace") {
+        return Ok(CommandOutcome::captured(
+            1,
+            Vec::new(),
+            format!("agsh: {name} is unavailable in a private session\n").into_bytes(),
+        ));
+    }
+    // Only the builtins that consult history need a copy from the interactive
+    // parent. This also covers invocations inside aliases and functions.
+    if matches!(name, "history" | "agcontext")
+        || (matches!(name, "agz" | "agjump") && !args.is_empty())
+        || (name == "agenv"
+            && matches!(
+                args.first().map(String::as_str),
+                Some("history" | "hist" | "restore")
+            ))
+    {
+        state.load_pipeline_history()?;
+    }
     match name {
         "cd" => builtin_cd(args, state),
-        "pwd" => Ok(CommandOutcome::captured(
-            0,
-            format!("{}\n", state.cwd().display()).into_bytes(),
-            Vec::new(),
-        )),
+        "pwd" => Ok(builtin_pwd(args, state)),
         "export" => builtin_export(args, state),
         "unset" => builtin_unset(args, state),
         "set" => Ok(builtin_set(args, state)),
@@ -886,6 +906,7 @@ pub fn run_builtin(
         "true" => Ok(CommandOutcome::captured(0, Vec::new(), Vec::new())),
         "false" => Ok(CommandOutcome::captured(1, Vec::new(), Vec::new())),
         "type" => builtin_type(args, state),
+        "hash" => Ok(builtin_hash(args, state)),
         "which" => builtin_which(args, state),
         "command" => builtin_command(args, state),
         "alias" => builtin_alias(args, state),
@@ -1121,7 +1142,48 @@ fn builtin_local(args: &[String], state: &mut ShellState) -> CommandOutcome {
     CommandOutcome::captured(exit_code, Vec::new(), err.into_bytes())
 }
 
+/// Consume -L/-P in order. A bare dash remains the OLDPWD operand.
+fn directory_options(mut args: &[String]) -> (bool, &[String]) {
+    let mut physical = false;
+    while let Some((flag, rest)) = args.split_first() {
+        if flag == "--" {
+            return (physical, rest);
+        }
+        let Some(opts) = flag.strip_prefix('-') else {
+            break;
+        };
+        if opts.is_empty() || !opts.bytes().all(|c| matches!(c, b'P' | b'L')) {
+            break;
+        }
+        physical = opts.ends_with('P');
+        args = rest;
+    }
+    (physical, args)
+}
+
+fn builtin_pwd(args: &[String], state: &ShellState) -> CommandOutcome {
+    let (physical, _) = directory_options(args);
+    let path = if physical {
+        match std::env::current_dir() {
+            Ok(path) => path,
+            Err(error) => {
+                return CommandOutcome::captured(
+                    1,
+                    vec![],
+                    format!("agsh: pwd: {error}\n").into_bytes(),
+                )
+            }
+        }
+    } else {
+        state.cwd().to_path_buf()
+    };
+    let mut bytes = path.as_os_str().as_encoded_bytes().to_vec();
+    bytes.push(b'\n');
+    CommandOutcome::captured(0, bytes, vec![])
+}
+
 fn builtin_cd(args: &[String], state: &mut ShellState) -> Result<CommandOutcome, ShellError> {
+    let (physical, args) = directory_options(args);
     let mut print_target = false;
     let target = match args.first().map(String::as_str) {
         Some("-") => {
@@ -1155,7 +1217,20 @@ fn builtin_cd(args: &[String], state: &mut ShellState) -> Result<CommandOutcome,
     };
     // Default to logical (-L) path handling like bash: normalize `.`/`..`
     // textually rather than resolving symlinks.
-    let logical = normalize_logical_path(&absolute);
+    let logical = if physical {
+        match absolute.canonicalize() {
+            Ok(path) => path,
+            Err(error) => {
+                return Ok(CommandOutcome::captured(
+                    1,
+                    vec![],
+                    format!("agsh: cd: {}: {error}\n", absolute.display()).into_bytes(),
+                ))
+            }
+        }
+    } else {
+        normalize_logical_path(&absolute)
+    };
     if let Err(error) = std::env::set_current_dir(&logical) {
         return Ok(CommandOutcome::captured(
             1,
@@ -1222,6 +1297,28 @@ fn builtin_z(args: &[String], state: &mut ShellState) -> Result<CommandOutcome, 
 }
 
 fn builtin_trace(args: &[String], state: &ShellState) -> CommandOutcome {
+    if matches!(args.first().map(String::as_str), Some("storage" | "prune")) {
+        state.set_trace_maintenance(true);
+        let result = match args {
+            [cmd] if cmd == "storage" => state.trace_storage(false, false),
+            [cmd, flag] if cmd == "prune" && matches!(flag.as_str(), "--apply" | "--dry-run") => {
+                state.trace_storage(flag == "--apply", flag == "--dry-run")
+            }
+            _ => {
+                return CommandOutcome::captured(
+                    2,
+                    Vec::new(),
+                    b"usage: agtrace storage | agtrace prune --dry-run|--apply\n".to_vec(),
+                )
+            }
+        };
+        return match result {
+            Ok(report) => CommandOutcome::captured(0, report.into_bytes(), Vec::new()),
+            Err(e) => {
+                CommandOutcome::captured(1, Vec::new(), format!("agtrace: {e}\n").into_bytes())
+            }
+        };
+    }
     // `agtrace grep <pattern> <ref>` — search a captured trace for a bounded,
     // structured result instead of re-running the command or dumping the whole raw.
     if args.first().map(String::as_str) == Some("grep") {
@@ -3265,7 +3362,13 @@ fn builtin_jobs(args: &[String], state: &ShellState) -> CommandOutcome {
             );
         }
     }
-    let mut out = state.job_listing().join("\n");
+    let mut out = match state.pipeline_jobs(args) {
+        Ok(Some(rows)) => rows.join("\n"),
+        Ok(None) => state.list_jobs(args).join("\n"),
+        Err(error) => {
+            return CommandOutcome::captured(1, Vec::new(), format!("jobs: {error}\n").into_bytes())
+        }
+    };
     if !out.is_empty() {
         out.push('\n');
     }
@@ -3273,38 +3376,37 @@ fn builtin_jobs(args: &[String], state: &ShellState) -> CommandOutcome {
 }
 
 fn builtin_fg(args: &[String], state: &ShellState) -> CommandOutcome {
-    let spec = args.first().map(String::as_str).unwrap_or("%+");
-    let Some(pgid) = state.job_pgid(spec) else {
-        return CommandOutcome::captured(
-            1,
-            Vec::new(),
-            format!("fg: {spec}: no such job\n").into_bytes(),
-        );
-    };
-    let _ = signal_process_group(pgid, Signal::CONT);
-    state.set_job_running(spec);
-    let code = state.wait_for_jobs(Some(spec)).unwrap_or(0);
-    CommandOutcome::captured(code, Vec::new(), Vec::new())
+    resume_job(args, state, true)
 }
 
 fn builtin_bg(args: &[String], state: &ShellState) -> CommandOutcome {
+    resume_job(args, state, false)
+}
+
+fn resume_job(args: &[String], state: &ShellState, foreground: bool) -> CommandOutcome {
     let spec = args.first().map(String::as_str).unwrap_or("%+");
-    let Some(pgid) = state.job_pgid(spec) else {
-        return CommandOutcome::captured(
+    let (name, status) = if foreground {
+        ("fg", state.foreground_job(spec))
+    } else {
+        ("bg", state.background_job(spec))
+    };
+    match status {
+        Some(code) => CommandOutcome::captured(code, Vec::new(), Vec::new()),
+        None => CommandOutcome::captured(
             1,
             Vec::new(),
-            format!("bg: {spec}: no such job\n").into_bytes(),
-        );
-    };
-    let _ = signal_process_group(pgid, Signal::CONT);
-    state.set_job_running(spec);
-    CommandOutcome::captured(0, Vec::new(), Vec::new())
+            format!("{name}: {spec}: no such job\n").into_bytes(),
+        ),
+    }
 }
 
 fn builtin_wait(args: &[String], state: &ShellState) -> CommandOutcome {
     if args.is_empty() {
-        state.wait_for_jobs(None);
-        return CommandOutcome::captured(0, Vec::new(), Vec::new());
+        return CommandOutcome::captured(
+            state.wait_for_jobs(None).unwrap_or(1),
+            Vec::new(),
+            Vec::new(),
+        );
     }
     let mut exit_code = 0;
     let mut err = String::new();
@@ -3936,55 +4038,114 @@ fn pad_number(sign: &str, body: &str, width: Option<usize>, left: bool, zero: bo
     }
 }
 
+/// POSIX `hash`: list, fill or (`-r`) forget remembered command locations.
+/// Virtual environments call `hash -r` after changing PATH.
+fn builtin_hash(args: &[String], state: &mut ShellState) -> CommandOutcome {
+    let mut names = args;
+    let mut reset = false;
+    while let Some((flag, rest)) = names.split_first() {
+        match flag.as_str() {
+            "--" => {
+                names = rest;
+                break;
+            }
+            "-r" => reset = true,
+            _ if flag.starts_with('-') => {
+                return CommandOutcome::captured(
+                    2,
+                    Vec::new(),
+                    format!(
+                        "agsh: hash: {flag}: unsupported option\nusage: hash [-r] [name ...]\n"
+                    )
+                    .into_bytes(),
+                )
+            }
+            _ => break,
+        }
+        names = rest;
+    }
+    if reset {
+        state.clear_path_cache();
+    } else if names.is_empty() {
+        let mut out = String::new();
+        for path in state.hashed_paths() {
+            out.push_str(&format!("{}\n", path.display()));
+        }
+        return CommandOutcome::captured(0, out.into_bytes(), Vec::new());
+    }
+    let path_value = state.lookup("PATH").map(str::to_owned);
+    let mut err = String::new();
+    for name in names {
+        if name.contains('/') || is_builtin(name) || state.function(name).is_some() {
+            continue;
+        }
+        match Resolver::default().resolve_external_only(name, path_value.as_deref()) {
+            Some(CommandResolution::External(path)) => {
+                state.cache_path_lookup(path_value.clone().unwrap_or_default(), name, path);
+            }
+            _ => err.push_str(&format!("agsh: hash: {name}: not found\n")),
+        }
+    }
+    CommandOutcome::captured(i32::from(!err.is_empty()), Vec::new(), err.into_bytes())
+}
+
 fn builtin_type(args: &[String], state: &ShellState) -> Result<CommandOutcome, ShellError> {
     let mut out = String::new();
     let mut err = String::new();
     let mut exit_code = 0;
+    let all = args.first().is_some_and(|flag| flag == "-a");
+    let args = if all { &args[1..] } else { args };
+    let args = if args.first().is_some_and(|flag| flag == "--") {
+        &args[1..]
+    } else {
+        args
+    };
     let resolver = Resolver::default();
     for arg in args {
+        let start = out.len();
         if state.function(arg).is_some() {
             out.push_str(&format!("{arg} is a function\n"));
-            continue;
+            if !all {
+                continue;
+            }
         }
-
         if let Some(value) = state.alias(arg) {
             out.push_str(&format!("{arg} is aliased to {value}\n"));
-            continue;
+            if !all {
+                continue;
+            }
         }
-
         if let Some(value) = state.abbreviation(arg) {
             out.push_str(&format!("{arg} is abbreviated to {value}\n"));
-            continue;
+            if !all {
+                continue;
+            }
         }
-
-        // Builtins take precedence at execution, so report them as such — using
-        // the authoritative `is_builtin` set rather than the resolver's narrower
-        // list (which omitted getopts/trap/local/…, so `type getopts` wrongly
-        // reported the external /usr/bin/getopts).
         if is_builtin(arg) {
             out.push_str(&format!("{arg} is an agsh builtin\n"));
-            continue;
+            if !all {
+                continue;
+            }
         }
-
-        match resolver.resolve(arg, state.lookup("PATH")) {
-            CommandResolution::Builtin(name) => {
-                out.push_str(&format!("{name} is an agsh builtin\n"))
+        let path = state.lookup("PATH");
+        let mut report = |candidate: PathBuf| {
+            out.push_str(&format!("{arg} is {}\n", candidate.display()));
+        };
+        if all && !arg.contains('/') {
+            for dir in path.unwrap_or_default().split(':') {
+                let candidate = PathBuf::from(if dir.is_empty() { "." } else { dir }).join(arg);
+                if agsh_compat::is_executable_file(&candidate) {
+                    report(candidate);
+                }
             }
-            CommandResolution::External(path) => {
-                out.push_str(&format!("{arg} is {}\n", path.display()))
-            }
-            CommandResolution::Function(name) => out.push_str(&format!("{name} is a function\n")),
-            CommandResolution::Alias(value) => {
-                out.push_str(&format!("{arg} is aliased to {value}\n"))
-            }
-            CommandResolution::Abbreviation(value) => {
-                out.push_str(&format!("{arg} is abbreviated to {value}\n"))
-            }
-            CommandResolution::Plugin(name) => out.push_str(&format!("{name} is an agsh plugin\n")),
-            CommandResolution::NotExecutable(_) | CommandResolution::NotFound(_) => {
-                err.push_str(&format!("agsh: type: {arg}: not found\n"));
-                exit_code = 1;
-            }
+        } else if let Some(CommandResolution::External(candidate)) =
+            resolver.resolve_external_only(arg, path)
+        {
+            report(candidate);
+        }
+        if out.len() == start {
+            err.push_str(&format!("agsh: type: {arg}: not found\n"));
+            exit_code = 1;
         }
     }
     Ok(CommandOutcome::captured(

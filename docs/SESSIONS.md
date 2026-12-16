@@ -13,7 +13,7 @@ it back.
 
 ## How it works
 
-Each interactive session appends its state **deltas** to a per-session JSONL
+An ordinary interactive session appends its state **deltas** to a per-session JSONL
 journal the moment they are observed (diffed at every command boundary):
 
 - working directory
@@ -35,6 +35,31 @@ lose recent deltas that the OS had not yet made durable.
 
 Journaling is strictly interactive (TTY-gated). `agsh -c`, scripts, and piped
 sessions never journal, so non-interactive behavior is byte-identical.
+
+## Private sessions
+
+Start with `agsh --private` or `AGSH_PRIVATE=1 agsh`. This policy is fixed
+at startup and propagated to child agsh invocations through the environment.
+Unsetting a variable later cannot turn on persistence in the current shell.
+Use `--norc` as well to skip the user's startup file.
+
+| Surface | Normal use | Private session |
+| --- | --- | --- |
+| History | Interactive history writer, arrow navigation, Ctrl-R, suggestions, `history`, `agz` and `agenv restore` | No history file load, fallback query or command recording |
+| Journal | State deltas, foreground command, job changes, restore banner and `resume` | No recorder, banner or recovery lookup |
+| Captures | Output modes can store raw streams, indexed by `agtrace` | No durable raw traces, storage inspection or trace retrieval |
+| Kept jobs | Broker logs, replay, attach and detached hints | `keep`, `agjob`, `--keep` and `--attach` refused, no hints |
+| Agent transcripts | `sessions` discovers and resumes provider sessions | Lookup refused |
+| Terminal | Prompt and command titles, working-directory metadata, OSC 133 boundaries | Boundary marks retained, agsh titles and directory marks suppressed |
+
+This is a storage preference. Raw output still reaches the terminal, pipes
+and files. Environment variables still reach child programs. Explicit
+redirects, user hooks, temporary command data, terminal scrollback, host
+recordings, agent providers and other programs have their own storage.
+Private mode cannot erase prior data. In normal sessions, sensitive variable
+names suppress assignment suggestions and selected journal fields, but
+history, function bodies, aliases, arguments and raw output can still contain
+secrets. Treat them as private files.
 
 ## `resume` — restore a dead session
 
@@ -63,11 +88,20 @@ banner. Banner or no banner, retained records remain discoverable:
 ```sh
 resume          # restore the most recent dead session
 resume list     # show restorable sessions (age, cwd, changes, what ran)
+resume preview [N]  # inspect names, attributes and recorded job count without applying
 resume N        # restore the Nth listed one
 ```
 
-Restore **replays the folded deltas** onto the live shell — last write wins per
-key; commands are never re-run, so restoring has no side effects. Afterwards:
+Preview omits command bodies and values, leaves the current shell unchanged
+and leaves the journal eligible. Numbers follow the current list order, so
+check the list again if another session has exited. Applying a restore can
+change the current directory and activate its trusted project environment.
+The last retained record for a key wins. New scalar binding records preserve
+the integer attribute and distinguish an exported-but-unset variable from an
+empty string. Old value-only records still load with their original semantics.
+Commands from the journal never run during restore.
+
+After applying state, agsh reports what was running.
 
 - the foreground command that died gets a program-aware hint — Claude/Codex
   sessions are genuinely resumable (`sessions` finds the transcript and
